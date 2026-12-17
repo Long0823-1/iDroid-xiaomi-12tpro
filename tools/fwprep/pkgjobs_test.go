@@ -206,8 +206,34 @@ func TestJobRemovesPackageJobsDespiteOtherFailures(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
+	// And a list of the daemons tweaks ask for, of a tweak that is no longer there.
+	tweaks := filepath.Join(root, "private/var/jb/usr/lib/TweakInject")
+	list := filepath.Join(root, tweakDaemonsPath)
+	for _, d := range []string{tweaks, filepath.Dir(list)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(list, []byte("akd\nmediaserverd\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tweaks, "Left.plist"), []byte(`{ Filter = { Executables = ( akd ); }; }`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tweaks, "Left.dylib"), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobCmd([]string{"-root", root, "-packages"}); err == nil {
+		t.Fatal("the broken staged app went unreported")
+	}
+	if raw, err := os.ReadFile(list); err != nil || string(raw) != "akd\n" {
+		t.Errorf("list after a failed preparation = %q, %v", raw, err)
+	}
 	if err := jobCmd([]string{"-root", root}); err == nil {
 		t.Fatal("the broken staged app went unreported")
+	}
+	if _, err := os.Stat(list); !os.IsNotExist(err) {
+		t.Error("the list is still there with packages off", err)
 	}
 	raw, err := os.ReadFile(cache)
 	if err != nil {
@@ -223,5 +249,58 @@ func TestJobRemovesPackageJobsDespiteOtherFailures(t *testing.T) {
 	}
 	if _, there := lds[lsdKey]; !there {
 		t.Error("the system's job is gone")
+	}
+}
+
+func TestSyncTweakDaemons(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "private/var/jb/usr/lib/TweakInject")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	list := filepath.Join(root, tweakDaemonsPath)
+	tweak := func(name, filter string, library bool) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name+".plist"), []byte(filter), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if library {
+			if err := os.WriteFile(filepath.Join(dir, name+".dylib"), nil, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// No tweak: no list.
+	if err := syncTweakDaemons(root, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(list); !os.IsNotExist(err) {
+		t.Fatal("a list without tweaks", err)
+	}
+
+	// As tweaks write them: the old text form, and XML.
+	tweak("Apps", `{ Filter = { Bundles = ( "com.apple.springboard" ); }; }`, true)
+	tweak("Daemons", `{ Filter = { Executables = ( mediaserverd, "akd", launchd, "idroid-installd", "a/b", "" ); }; }`, true)
+	tweak("Xml", `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Filter</key><dict>
+<key>Executables</key><array><string>akd</string><string>backboardd</string></array></dict></dict></plist>`, true)
+	tweak("NoLibrary", `{ Filter = { Executables = ( locationd ); }; }`, false)
+	tweak("Broken", `{ Filter = `, true)
+	for range 2 {
+		if err := syncTweakDaemons(root, true); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(list)
+		if err != nil || string(raw) != "akd\nbackboardd\nmediaserverd\n" {
+			t.Fatalf("list = %q, %v", raw, err)
+		}
+	}
+	// The setting off: no list, and none to remove the next time.
+	for range 2 {
+		if err := syncTweakDaemons(root, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(list); !os.IsNotExist(err) {
+			t.Fatal("a list with packages off", err)
+		}
 	}
 }

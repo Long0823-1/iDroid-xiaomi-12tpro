@@ -269,6 +269,9 @@ bool sandboxed(int32_t pid);
 bool tweak_injected(int32_t pid);
 // Whether iDroid's Anisette v3 bridge was injected into akd by ikernel.
 bool anisette_injected(int32_t pid);
+// Once, in the first process and after init_first: reads the daemons tweaks ask to be loaded
+// into (with --tweaks; /System/Library/Caches/idroid/tweak-daemons, which fwprep writes).
+void load_tweak_daemons();
 // The sandbox data container path of a process (empty if uncontainerized).
 void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);
