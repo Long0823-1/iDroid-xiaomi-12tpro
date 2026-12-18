@@ -43,6 +43,9 @@ void log_guest_frames(uint64_t) {}
 namespace ipc {
 void task_destroy(int, int32_t) {}
 }  // namespace ipc
+namespace identity {
+bool duo() { return false; }
+}  // namespace identity
 namespace torch {
 void on_process_exit() {}
 void release_process(int32_t) {}

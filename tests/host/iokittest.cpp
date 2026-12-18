@@ -89,6 +89,7 @@ static bool g_test_mac = false;
 namespace identity {
 unsigned display_scale() { return 2; }
 bool mac() { return g_test_mac; }
+bool duo() { return false; }
 const Identity& get() {
   static Identity i;
   return i;
@@ -148,10 +149,11 @@ void event_signal(uint64_t name, uint64_t value) {
   }
   g_swap_test_cv.notify_all();
 }
-gpulink::SwapResult swap_surface(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t) {
+gpulink::SwapResult swap_surface(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t,
+                                 uint32_t, uint32_t) {
   return gpulink::SwapResult::Separate;
 }
-bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { return false; }
+bool present_surface(uint32_t, bool*, uint64_t, uint64_t, uint32_t, uint32_t) { return false; }
 }  // namespace gpu
 
 static int g_changed_calls = 0;
