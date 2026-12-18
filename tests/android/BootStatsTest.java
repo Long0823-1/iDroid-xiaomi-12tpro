@@ -3,19 +3,96 @@
 package dev.idroid.panel;
 
 public class BootStatsTest {
+    private static void expect(BootStats b, long at, BootStats.Waiting expected) {
+        if (b.help(at) != expected)
+            throw new AssertionError("at " + at + " expected " + expected + " got " + b.help(at));
+    }
+
+    private static void slowBoot() {
+        BootStats phone = new BootStats(100, 70);
+        expect(phone, 999999, null);  // other devices and custom programs never opt in
+        phone.watchPhone(false);
+        expect(phone, 60099, null);
+        expect(phone, 60100, BootStats.Waiting.PREPARATION);
+        phone.launched = 61000;
+        expect(phone, 62000, BootStats.Waiting.PANEL);
+        phone.connection(63000);
+        phone.sample(64000, 70, 60);  // frames of an earlier guest do not count
+        expect(phone, 64000, BootStats.Waiting.FRAME);
+        phone.sample(65000, 71, 60);
+        expect(phone, 65000, BootStats.Waiting.HOME);
+        phone.home(66000);
+        phone.sample(300000, 71, 60);  // a static Home Screen
+        expect(phone, 300000, null);
+
+        BootStats first = new BootStats(100, 0);
+        first.watchPhone(true);
+        first.launched = 1000;
+        first.resume(179000, 99);
+        expect(first, 180099, null);
+        expect(first, 180100, BootStats.Waiting.PANEL);
+        if (!first.beginRestart(180100) || first.beginRestart(180100)) throw new AssertionError();
+        expect(first, 180101, null);
+        BootStats replacement = new BootStats(181000, 0);
+        replacement.watchPhone(false);
+        expect(replacement, 241000, BootStats.Waiting.PREPARATION);
+        if (replacement.beginRestart(241000)) throw new AssertionError("cannot stop preparation");
+        expect(first, 241000, null);
+        first.endRestart();
+        expect(first, 241001, BootStats.Waiting.PANEL);
+        first.dismissHelp();
+        expect(first, 500000, null);
+
+        BootStats next = new BootStats(500000, 0);
+        next.watchPhone(false);
+        expect(next, 560000, BootStats.Waiting.PREPARATION);
+        next.failed = true;
+        expect(next, 560001, null);
+    }
+
     public static void main(String[] args) {
+        slowBoot();
+        java.util.List<String> filtered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
+                "--sileo", "--guest-env", "VALUE=--tweaks", "--tweaks", "--gpu", "@host",
+                "/bin/example", "--sileo"));
+        if (!filtered.equals(java.util.Arrays.asList("--guest-env", "VALUE=--tweaks",
+                "--gpu", "@host", "/bin/example", "--sileo")))
+            throw new AssertionError("phone-only flags must not leak to iPad or consume option values");
+        for (String flag : new String[]{"--avc-decoder", "--hevc-decoder", "--pacga-trap"}) {
+            filtered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
+                    flag, "--sileo", "--tweaks", "--gpu", "@host"));
+            if (!filtered.equals(java.util.Arrays.asList(flag, "--gpu", "@host")))
+                throw new AssertionError("package flags after " + flag + " must be removed");
+        }
         if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--root", "dir", "--gpu", "@host")))
             throw new AssertionError("GPU host");
-        if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--no-qos-nice", "--gpu", "@host")))
-            throw new AssertionError("GPU host after a flag without a value");
+        if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--sileo", "--gpu", "@host")))
+            throw new AssertionError("GPU after package flag");
+        if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--sileo", "--tweaks", "--gpu", "@host")))
+            throw new AssertionError("GPU after tweak flag");
+        for (String flag : new String[]{"--no-qos-nice", "--pacga-trap", "--avc-decoder", "--hevc-decoder"}) {
+            if (BootStats.optionWidth(flag) != 1) throw new AssertionError("expected width 1 for " + flag);
+            if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", flag, "--gpu", "@host")))
+                throw new AssertionError("GPU host after " + flag);
+            if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--only", flag, "--gpu", "@host")))
+                throw new AssertionError("GPU host after value " + flag);
+            for (String[] command : new String[][]{
+                    {"ikernel", flag, "--only", "--gpu", "--refresh", "60"},
+                    {"ikernel", "--only", flag, "/bin/example", "--gpu", "socket"},
+                    {"ikernel", flag, "/bin/example", "--gpu", "socket"},
+                    {"ikernel", "--gpu", "@host", flag, "--gpu", ""}
+            }) {
+                if (BootStats.requestsGpu(java.util.Arrays.asList(command)))
+                    throw new AssertionError("CPU mode with " + flag);
+            }
+        }
+        for (String opt : new String[]{"--gpu", "--serial", "--only", null}) {
+            if (BootStats.optionWidth(opt) != 2) throw new AssertionError("expected width 2 for " + opt);
+        }
         for (String[] command : new String[][]{
-                {"ikernel", "--no-qos-nice", "--only", "--gpu", "--refresh", "60"},
-                {"ikernel", "--only", "--no-qos-nice", "/bin/example", "--gpu", "socket"},
-                {"ikernel", "--no-qos-nice", "/bin/example", "--gpu", "socket"},
                 {"ikernel", "--root", "dir", "/bin/example", "--gpu", "socket"},
                 {"ikernel", "--only", "--gpu", "--refresh", "60"},
                 {"ikernel", "--gpu-not", "camera", "--gpu-record", "file"},
-                {"ikernel", "--gpu", "@host", "--no-qos-nice", "--gpu", ""},
                 {"ikernel", "--gpu"},
                 {"ikernel", "--gpu", ""}
         }) {

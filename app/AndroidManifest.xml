@@ -16,6 +16,7 @@
     <!-- The first-run guide: the firmware's download (DownloadService) and the checks. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
@@ -28,8 +29,14 @@
          front: asked at the first start, never in the background. -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
+
+    <queries>
+        <package android:name="moe.shizuku.privileged.api" />
+    </queries>
 
     <application
+        android:name=".IdroidApp"
         android:label="iDroid"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
@@ -71,6 +78,24 @@
             android:authorities="dev.idroid.panel.logs"
             android:exported="false"
             android:grantUriPermissions="true" />
+        <provider
+            android:name=".PrivilegeBinderProvider"
+            android:authorities="dev.idroid.panel.privilege"
+            android:exported="false" />
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="dev.idroid.panel.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL">
+            <meta-data
+                android:name="moe.shizuku.client.V3_SUPPORT"
+                android:value="true" />
+        </provider>
+        <meta-data
+            android:name="moe.shizuku.client.V3_SUPPORT"
+            android:value="true" />
         <!-- iOS kept running while the app is elsewhere (BackgroundService). -->
         <service
             android:name=".BackgroundService"
@@ -118,5 +143,33 @@
                 <data android:mimeType="application/vnd.iphone" />
             </intent-filter>
         </activity>
+        <!-- Files shared to On My iPhone in iOS's Files app (SendActivity). -->
+        <activity
+            android:name=".SendActivity"
+            android:exported="true"
+            android:label="@string/send_target"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+        <!-- iOS's files in Android's Files app and file pickers (IosFiles). -->
+        <provider
+            android:name=".IosFiles"
+            android:authorities="dev.idroid.panel.files"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
     </application>
 </manifest>

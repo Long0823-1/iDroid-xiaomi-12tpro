@@ -15,6 +15,10 @@ rm -rf "$O/idroid-installd.dSYM"
 codesign -f -s - --entitlements guest/installer/entitlements.plist "$O/idroid-installd" 2>/dev/null
 ls -l "$O/idroid-installd"
 
+xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -Wall   guest/installer/idroid-pkgclient.c -o "$O/idroid-pkgclient"
+codesign -f -s - "$O/idroid-pkgclient" 2>/dev/null
+ls -l "$O/idroid-pkgclient"
+
 # Package the Maps widget adapter with the other files staged in /usr/libexec.
 xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -Os -fobjc-arc -Wall \
   -dynamiclib -install_name /usr/libexec/idroid-map-snapshot.dylib -framework Foundation \
@@ -54,3 +58,15 @@ xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall -fob
 codesign -f -s - --entitlements guest/share/Folder.entitlements "$folder"
 build_share guest/clipboard/main.m -framework FileProvider -o "$app/Install"
 codesign -f -s - --entitlements guest/share/Folder.entitlements "$app"
+
+# Phone motion adapter for Compass and Measure.
+xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -Os -fobjc-arc -Wall -Werror \
+  -dynamiclib -install_name /usr/libexec/idroid-sensors.dylib -framework Foundation -framework CoreLocation \
+  -framework UIKit -framework CoreMotion guest/panel/Motion.m -o "$O/idroid-sensors.dylib"
+codesign -f -s - "$O/idroid-sensors.dylib"
+
+# User-session input source for the Mac key bar.
+xcrun -sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -Os -Wall \
+  -framework Carbon -framework CoreFoundation -framework ApplicationServices -framework CoreGraphics \
+  guest/panel/mac-input.c -o "$O/idroid-mac-input"
+codesign -f -s - "$O/idroid-mac-input"

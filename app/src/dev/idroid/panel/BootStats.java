@@ -11,14 +11,73 @@ final class BootStats {
     boolean failed, gpu, serviceGpu;
     Process child;
 
-    // ikernel takes option/value pairs up to the guest executable (kernel/main.cpp).
-    // The only exception is --no-qos-nice, which takes no value.
+    // A long boot is a reason to offer help, never to decide the guest has hung.
+    // First boot builds the LaunchServices database and Home Screen layout.
+    enum Waiting { PREPARATION, PANEL, FRAME, HOME }
+    private long offerAt = -1;
+    private boolean restarting;
+
+    synchronized void watchPhone(boolean firstBoot) {
+        offerAt = start + (firstBoot ? 180_000 : 60_000);
+    }
+
+    synchronized void dismissHelp() {
+        offerAt = -1;
+    }
+
+    synchronized Waiting waiting(long now) {
+        if (offerAt < 0 || now < offerAt || ready >= 0 || ended()) return null;
+        if (launched < 0) return Waiting.PREPARATION;
+        if (connected < 0) return Waiting.PANEL;
+        return first < 0 ? Waiting.FRAME : Waiting.HOME;
+    }
+
+    // A restart may still be in the worker while its replacement is preparing the next boot.
+    synchronized Waiting help(long now) {
+        return restarting ? null : waiting(now);
+    }
+
+    synchronized boolean beginRestart(long now) {
+        Waiting stage = help(now);
+        if (stage == null || stage == Waiting.PREPARATION) return false;
+        restarting = true;
+        return true;
+    }
+
+    synchronized void endRestart() { restarting = false; }
+
+    // Value-less ikernel flags from kernel/main.cpp; every other option takes one value.
+    static int optionWidth(String arg) {
+        return "--no-qos-nice".equals(arg) || "--sileo".equals(arg)
+                || "--tweaks".equals(arg) || "--avc-decoder".equals(arg)
+                || "--hevc-decoder".equals(arg) || "--pacga-trap".equals(arg) ? 1 : 2;
+    }
+
+    /** Keep developer arguments intact while excluding iPhone-only flags on other guests. */
+    static java.util.List<String> withoutPhonePackageFlags(java.util.List<String> args) {
+        java.util.List<String> result = new java.util.ArrayList<>();
+        for (int i = 0; i < args.size(); ) {
+            String option = args.get(i++);
+            if (!option.startsWith("-")) {
+                result.add(option);
+                result.addAll(args.subList(i, args.size()));
+                break;
+            }
+            if ("--sileo".equals(option) || "--tweaks".equals(option)) continue;
+            result.add(option);
+            if (optionWidth(option) == 2 && i < args.size()) result.add(args.get(i++));
+        }
+        return result;
+    }
+
+    // ikernel takes option/value pairs up to the guest executable (kernel/main.cpp),
+    // except the value-less flags listed in optionWidth.
     static boolean requestsGpu(java.util.List<String> command) {
         boolean gpu = false;
         for (int i = 1; i + 1 < command.size(); ) {
             String option = command.get(i++);
             if (!option.startsWith("-")) break;
-            if ("--no-qos-nice".equals(option)) continue;
+            if (optionWidth(option) == 1) continue;
             String value = command.get(i++);
             if ("--gpu".equals(option)) gpu = !value.isEmpty();
         }

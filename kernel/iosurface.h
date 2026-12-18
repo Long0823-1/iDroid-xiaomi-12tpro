@@ -22,6 +22,8 @@ struct Plane {
   uint8_t element_width, element_height;
   uint64_t base = 0;  // IOSurfacePlaneBase: byte offset of plane backing start (<= offset when extended pixels exist)
   bool has_base = false;
+  bool has_offset = false;
+  uint32_t ext_left = 0, ext_right = 0, ext_top = 0, ext_bottom = 0;
 };
 
 // The creation properties that decide a surface's layout (0: derive it).
@@ -48,8 +50,13 @@ void set_bulk_attachments(uint8_t* at, const uint8_t* from, uint64_t have, uint6
 void init();
 // Forgets this process's mappings (exec: the address space is gone).
 void reset();
+// Keep this process's local mapping table stable across the host fork.
+void before_fork();
+void after_fork(bool child);
 // In a fork's child: a lock a thread of the parent's held is not held here.
 void reset_after_fork();
+// Releases orphaned mappings captured across fork once VM and memobj locks are reset.
+void finish_fork_cleanup();
 void port_gone(uint32_t id);
 
 // A user-client method (io_connect_method on IOSurfaceRoot). props is set for selector 0.
@@ -74,5 +81,9 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
 // Before this process reads the pixels of surface `id` without a lock of the client's (the
 // panel link's scan of the front buffer): they hold what the GPU drew.
 void cpu_reads(uint32_t id);
+// Before this process writes the pixels of surface `id` without a lock of the client's (the
+// scaler's copy into it): the GPU reads them at its next use, and the seed changes as at a
+// writer's unlock.
+void cpu_writes(uint32_t id);
 
 }  // namespace idroid::iosurface
