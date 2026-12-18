@@ -31,6 +31,13 @@ import java.util.Set;
 final class SileoBootstrap {
     static final String ENABLED = "sileo_enabled_";
     static final String TWEAKS_ENABLED = "tweaks_enabled_";
+    static final String LEGACY_ENABLED = "sileo_enabled";
+    static final String LEGACY_TWEAKS_ENABLED = "tweaks_enabled";
+    static final String LEGACY_GUEST_SILEO_MARKER = "private/var/idroid/sileo-enabled";
+    static final String LEGACY_GUEST_TWEAKS_MARKER = "private/var/idroid/tweaks-enabled";
+    static final String PREFS_SYNCED_MARKER = ".sileo-prefs-synced";
+    static final String ACTIVE_MARKER = ".sileo-enabled";
+    static final String TWEAKS_MARKER = ".tweaks-enabled";
 
     /**
      * Where the first installation comes from: the tar archive of what goes under
@@ -56,6 +63,75 @@ final class SileoBootstrap {
         if (Files.exists(pending(root).toPath(), LinkOption.NOFOLLOW_LINKS)) return false;
         return new File(jb, "Library/dpkg/status").isFile()
                 || new File(jb, ".installed_dopamine").isFile();
+    }
+
+    static boolean hasInstalledTweaks(File root) {
+        if (root == null || !isInstalled(root)) return false;
+        File jb = new File(root, "private/var/jb");
+        boolean hasInjector = new File(jb, "usr/lib/TweakInject.dylib").exists()
+                || new File(jb, "usr/lib/ellekit/libinjector.dylib").exists();
+        if (!hasInjector) return false;
+        for (String rel : new String[] {"usr/lib/TweakInject", "Library/MobileSubstrate/DynamicLibraries"}) {
+            File[] files = new File(jb, rel).listFiles();
+            if (files == null) continue;
+            for (File f : files) {
+                if (f.getName().endsWith(".dylib")) return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean resolveSileoEnabled(
+            boolean hasPerDeviceKey, boolean perDeviceValue,
+            boolean hasLegacyKey, boolean legacyValue,
+            boolean installedOrReady) {
+        if (!installedOrReady) return false;
+        if (hasPerDeviceKey) return perDeviceValue;
+        if (hasLegacyKey) return legacyValue;
+        return true;
+    }
+
+    static boolean resolveTweaksEnabled(
+            boolean sileoEnabled,
+            boolean hasPerDeviceKey, boolean perDeviceValue,
+            boolean hasLegacyKey, boolean legacyValue,
+            File root) {
+        if (!sileoEnabled) return false;
+        if (hasPerDeviceKey) return perDeviceValue;
+        if (hasLegacyKey) return legacyValue;
+        if (root != null && new File(root, LEGACY_GUEST_TWEAKS_MARKER).exists()) return true;
+        return hasInstalledTweaks(root);
+    }
+
+    static void syncRuntimeMarkers(File root, boolean sileoEnabled, boolean tweaksEnabled) {
+        if (root == null) return;
+        File home = root.getParentFile();
+        if (home != null && home.isDirectory()) {
+            setHostMarker(new File(home, PREFS_SYNCED_MARKER), true);
+            setHostMarker(new File(home, ACTIVE_MARKER), sileoEnabled);
+            setHostMarker(new File(home, TWEAKS_MARKER), sileoEnabled && tweaksEnabled);
+        }
+        try {
+            Files.deleteIfExists(new File(root, LEGACY_GUEST_SILEO_MARKER).toPath());
+            Files.deleteIfExists(new File(root, LEGACY_GUEST_TWEAKS_MARKER).toPath());
+        } catch (IOException ignored) {
+        }
+    }
+
+    private static void setHostMarker(File marker, boolean active) {
+        try {
+            if (active) {
+                if (!marker.isFile()) {
+                    Files.deleteIfExists(marker.toPath());
+                    try (OutputStream out = new FileOutputStream(marker)) {
+                        out.write("1\n".getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+            } else {
+                Files.deleteIfExists(marker.toPath());
+            }
+        } catch (IOException ignored) {
+        }
     }
 
     static void installOrRefresh(Archive archive, File root, boolean enabled) throws IOException {

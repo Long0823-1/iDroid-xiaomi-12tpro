@@ -245,6 +245,11 @@ extern bool g_guest_env_all[16];
 extern int g_nguest_env;
 extern bool g_sileo_enabled;  // read-only boot decision for the installer
 extern bool g_tweaks_enabled;
+extern bool g_ignore_host_markers;
+void set_sileo_enabled(bool enabled);
+void set_tweaks_enabled(bool enabled);
+bool sileo_active();
+bool tweaks_active();
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
 // added to the environment of every program.
 extern const char* g_panel_env;
@@ -269,6 +274,9 @@ bool sandboxed(int32_t pid);
 bool tweak_injected(int32_t pid);
 // Whether iDroid's Anisette v3 bridge was injected into akd by ikernel.
 bool anisette_injected(int32_t pid);
+// Once, in the first process and after init_first: reads the daemons tweaks ask to be loaded
+// into (with --tweaks; /System/Library/Caches/idroid/tweak-daemons, which fwprep writes).
+void load_tweak_daemons();
 // The sandbox data container path of a process (empty if uncontainerized).
 void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);

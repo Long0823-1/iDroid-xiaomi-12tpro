@@ -148,8 +148,21 @@ final class Gpu {
     /**
      * Starts the host and returns ikernel's options for a boot that draws with it; none
      * where there is no host to start. See attempts() for driver and compositor selection.
+     * `lighter`: the iPhone's picture where the CPU draws it (Probe.cpuRendering), the one a
+     * host for the wallpapers alone is told of.
      */
-    static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera) {
+    static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter, boolean enableCamera) {
+        return start(c, home, display, lighter, enableCamera, null);
+    }
+
+    /**
+     * Same as {@link #start(Context, File, PhoneDisplay, PhoneDisplay, boolean)}, running {@code beforeOptions}
+     * (if non-null) before selecting the panel mode when it comes from the guest identity file
+     * (iPad), and otherwise after gpu-host is listening and before inspecting root state
+     * (wallpaper cache and camera provider) so guest preparation can overlap Vulkan startup.
+     */
+    static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter,
+            boolean enableCamera, Runnable beforeOptions) {
         if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
@@ -169,6 +182,11 @@ final class Gpu {
             // Inspect the previous boot's log before clearing it (preferTurnip).
             List<Attempt> order = attempts(c, home, device);
             log.delete();
+            boolean prepDone = false;
+            if (beforeOptions != null && needsIdentityPanel(device, display)) {
+                beforeOptions.run();
+                prepDone = true;
+            }
             boolean timedOut = false;
             for (Attempt a : order) {
                 // The frames go to this app's window through the relay the package carries for a
@@ -192,6 +210,7 @@ final class Gpu {
                         }
                     }
                 }
+                PhoneDisplay drawn = a.probe.cpuRendering() ? lighter : display;
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
                 // them, and the identity says what the guest was told to draw. A watch's stay the
                 // iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
@@ -201,8 +220,8 @@ final class Gpu {
                 } else if (device == Device.IPHONE_DUO) {
                     int[] geom = Device.duoPanelGeometry(c);
                     Collections.addAll(cmd, "--mode", geom[0] + "x" + geom[1]);
-                } else if (display != null) {
-                    Collections.addAll(cmd, "--mode", display.mode());
+                } else if (drawn != null) {
+                    Collections.addAll(cmd, "--mode", drawn.mode());
                 } else if (device != Device.WATCH) {
                     int[] panel = panel(home);
                     if (panel != null)
@@ -216,6 +235,10 @@ final class Gpu {
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
                     remember(c, home, a, !timedOut);
+                    if (beforeOptions != null && !prepDone) {
+                        beforeOptions.run();
+                        prepDone = true;
+                    }
                     if (device.ios()) {
                         try {
                             File root = new File(home, "root");
@@ -243,6 +266,10 @@ final class Gpu {
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
         }
         return Collections.emptyList();
+    }
+
+    static boolean needsIdentityPanel(Device device, PhoneDisplay display) {
+        return device != Device.MAC && device != Device.WATCH && display == null;
     }
 
     private static boolean hasCameraProvider(File home) {

@@ -43,6 +43,9 @@ void log_guest_frames(uint64_t) {}
 namespace ipc {
 void task_destroy(int, int32_t) {}
 }  // namespace ipc
+namespace identity {
+bool duo() { return false; }
+}  // namespace identity
 namespace torch {
 void on_process_exit() {}
 void release_process(int32_t) {}
@@ -847,6 +850,71 @@ int main() {
           sm_ok = false;
         }
         waitpid(sb_resumed_hpid, nullptr, 0);
+      }
+
+      // Verify Preferences.app preloads GeneralSettingsUI + TweakInject + libidroid-prefloader.dylib,
+      // while .appex extensions are excluded from tweak injection.
+      mkp("/usr");
+      mkp("/usr/libexec");
+      touch("/usr/libexec/libidroid-prefloader.dylib", "prefloader");
+      {
+        int nenv = 1;
+        char** envp = static_cast<char**>(calloc(2, sizeof(char*)));
+        envp[0] = strdup("PATH=/usr/bin:/bin");
+        proc::apply_managed_tweaks("/Applications/Preferences.app/Preferences", &envp, &nenv);
+        bool got_pref_chain = false;
+        for (int i = 0; i < nenv; ++i) {
+          if (envp[i] &&
+              strstr(envp[i],
+                     "DYLD_INSERT_LIBRARIES=/System/Library/PrivateFrameworks/Settings/"
+                     "GeneralSettingsUI.framework/GeneralSettingsUI:"
+                     "/var/jb/usr/lib/TweakInject.dylib:"
+                     "/usr/libexec/libidroid-prefloader.dylib")) {
+            got_pref_chain = true;
+          }
+          free(envp[i]);
+        }
+        free(envp);
+        if (!got_pref_chain || !proc::tweak_injected(proc::self_pid())) sm_ok = false;
+      }
+      {
+        int nenv = 1;
+        char** envp = static_cast<char**>(calloc(2, sizeof(char*)));
+        envp[0] = strdup("PATH=/usr/bin:/bin");
+        proc::apply_managed_tweaks(
+            "/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget", &envp, &nenv);
+        if (proc::tweak_injected(proc::self_pid()) || nenv != 1) sm_ok = false;
+        free(envp[0]);
+        free(envp);
+      }
+      // Verify proc::info_of_pid reports a valid non-zero wall-clock start time.
+      {
+        proc::Info info{};
+        if (!proc::info_of_pid(proc::self_pid(), &info) || info.start_sec <= 1700000000LL ||
+            info.start_usec < 0 || info.start_usec >= 1000000) {
+          sm_ok = false;
+        }
+      }
+      // Verify live host-only runtime markers beside ".../root" dynamically toggle sileo_active()
+      // and tweaks_active() without requiring g_tweaks_enabled=true at boot.
+      {
+        mkp("/root");
+        char subroot[540];
+        snprintf(subroot, sizeof subroot, "%s/root", root);
+        path::set_root(subroot);
+        proc::set_sileo_enabled(false);
+        proc::set_tweaks_enabled(false);
+        touch("/.sileo-prefs-synced", "1\n");
+        if (proc::sileo_active() || proc::tweaks_active()) sm_ok = false;
+        touch("/.sileo-enabled", "1\n");
+        if (!proc::sileo_active() || proc::tweaks_active()) sm_ok = false;
+        touch("/.tweaks-enabled", "1\n");
+        if (!proc::sileo_active() || !proc::tweaks_active()) sm_ok = false;
+        rm("/.tweaks-enabled");
+        if (!proc::sileo_active() || proc::tweaks_active()) sm_ok = false;
+        rm("/.sileo-enabled");
+        rm("/.sileo-prefs-synced");
+        path::set_root(root);
       }
 
       proc::set_tweaks_enabled(false);

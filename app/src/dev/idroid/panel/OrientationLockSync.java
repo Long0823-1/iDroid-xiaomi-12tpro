@@ -76,24 +76,59 @@ final class OrientationLockSync {
         this.resyncOrientation = resyncOrientation;
     }
 
+    private boolean isDuoFoldedCover() {
+        return device.duo() && Device.duoFolded(app);
+    }
+
+    private boolean isTabletLikePosture() {
+        return device.ipad() || (device.duo() && !Device.duoFolded(app));
+    }
+
     int initialRequestedOrientation() {
+        if (isDuoFoldedCover()) return ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
         boolean androidLocked = readAndroidLocked();
+        boolean padMode = isTabletLikePosture();
         synchronized (STATE_LOCK) {
             if (sharedState != null && syncedDevice == device) {
                 return toRequestedOrientation(sharedState.activityMode());
             }
         }
-        OrientationLockSyncState preview = new OrientationLockSyncState(device.ipad(), androidLocked);
+        OrientationLockSyncState preview = new OrientationLockSyncState(padMode, androidLocked);
         return toRequestedOrientation(preview.activityMode());
     }
 
     int currentRequestedOrientation() {
+        if (isDuoFoldedCover()) return ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
         synchronized (STATE_LOCK) {
             if (sharedState != null && syncedDevice == device) {
                 return toRequestedOrientation(sharedState.activityMode());
             }
         }
         return initialRequestedOrientation();
+    }
+
+    /** Rebuilds orientation-lock policy when iPhone Duo folds (portrait cover) or unfolds (4-way inner). */
+    void onDuoPostureChanged() {
+        if (!device.duo()) return;
+        boolean androidLocked = readAndroidLocked();
+        int guestReport = readGuestFile();
+        OrientationLockSyncState state;
+        OrientationLockSyncState.Decision decision;
+        long now = SystemClock.uptimeMillis();
+        long seq;
+        synchronized (STATE_LOCK) {
+            cancelPendingPushLocked();
+            cancelReconcileLocked();
+            state = new OrientationLockSyncState(isTabletLikePosture(), androidLocked);
+            decision = state.onReattach(androidLocked, savedSynced, guestReport);
+            if (HomeReady.isSince(app, 0)) {
+                decision = state.onHomeReady(orientationSettled.getAsBoolean(), now);
+            }
+            sharedState = state;
+            syncedDevice = device;
+            seq = settleLocked(state, decision, now);
+        }
+        applyDecision(state, decision, seq);
     }
 
     @SuppressWarnings("deprecation")  // FileObserver(File, int) requires API 29
@@ -162,7 +197,7 @@ final class OrientationLockSync {
             } else {
                 cancelPendingPushLocked();
                 cancelReconcileLocked();
-                state = new OrientationLockSyncState(device.ipad(), androidLocked);
+                state = new OrientationLockSyncState(isTabletLikePosture(), androidLocked);
                 if (fresh) {
                     savedSynced = -1;  // Kernel.boot removed the record (forget)
                     decision = state.onFreshBoot(androidLocked);
@@ -191,7 +226,7 @@ final class OrientationLockSync {
             if (sharedState == null || syncedDevice != device) {
                 cancelPendingPushLocked();
                 cancelReconcileLocked();
-                sharedState = new OrientationLockSyncState(device.ipad(), readAndroidLocked());
+                sharedState = new OrientationLockSyncState(isTabletLikePosture(), readAndroidLocked());
                 syncedDevice = device;
                 savedSynced = -1;
             }

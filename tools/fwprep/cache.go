@@ -50,6 +50,7 @@ type codePatch struct {
 	padCPU      bool   // CPU overlay target verified on the pad as well as the phone
 	cpuSubcache string // when set, validate here and apply privately on the CPU only
 	cpuApp      bool   // gate on the app's Metal device, not the window server's
+	always      bool   // apply privately on iOS with or without a GPU (alwaysFile), with cpuSubcache
 	phone       bool   // only on the known phone cache, plus the known pad if alsoPad
 	alsoPad     bool   // the same target verified in padCacheUUID
 	keepWithGPU bool   // do not record original words in idroid-restore (needed on GPU too)
@@ -182,10 +183,36 @@ var codePatches = []codePatch{
 	{addr: 0x1B409055C, cpuSubcache: ".13", sum: "bcd421e838a0c4da10dfe6fbc5722e0402ce81a3eac35dee0ded37210d008096",
 		words: []uint32{branch(0x1B409055C, 0x1B40E8F5C)}},
 	// PRSCodableImage: use UTTypePNG instead of UTTypeHEIC for a new bitmap.
-	// HEVC encoding fails with -12782, leaving Settings with no image to decode.
+	// HEVC encoding fails with -12782, leaving Settings with no image to decode: "Unable to
+	// Save Wallpaper" from a photo, GPU or not. Same target in the iPad's cache.
 	// adrp/add x8, UTTypePNG (0x1E0BDCCE0), before the existing load.
-	{addr: 0x1C60B3DC0, cpuSubcache: ".17", sum: "4eef8fc7e52ca4aff89ea1862559cc88a4908aee046a2c448b11deb7391ecec6",
+	{addr: 0x1C60B3DC0, cpuSubcache: ".17", always: true, padCPU: true, sum: "4eef8fc7e52ca4aff89ea1862559cc88a4908aee046a2c448b11deb7391ecec6",
 		words: []uint32{0xB00D5948, 0x91338108}},
+	// +[PFParallaxAssetResource saveImage:toURL:error:] (PhotosFormats): a poster made from a photo
+	// archives its proxy image as HEIC, and HEVC encoding fails with -12782 here: "Unable to Save
+	// Wallpaper". The function takes the HEIC type identifier from the framework's table of
+	// constants and then uses it; the two words write the page and the offset of UTTypePNG
+	// (0x1E0BDCCE0) into the same register in its place. The reader,
+	// +newImageWithContentsOfURL:error:, makes its image source without a type. Same bytes in
+	// the iPad's cache.
+	{addr: 0x1B41A920C, cpuSubcache: ".13", always: true, padCPU: true, sum: "39e9f2c633039210f1a9ed75fe9b8232433a482b26be3fbf11b42dedd3c7b2a8",
+		words: []uint32{0xF0165188, 0x91338108}},
+	// PFFigEncodeCVPixelBufferToData and ...ToURL (PhotosFormats): the layer stack's matte and
+	// background are encoded as HEIF with the 'hvc1' codec, which fails here (-12782, "Failed to
+	// write layer stack"). Take the 'jpeg' codec constant (0x1E5AEA7A0, the one
+	// PFFigJPEGDataFromImage uses) in place of 'hvc1' (0x1E5AEA800): add x8, x8, #0x7a0.
+	{addr: 0x1B41B2820, cpuSubcache: ".13", always: true, padCPU: true, sum: "1239d82441fbff8dac609ced4f401f6f5aba694f4442a062fb46c0ca8a689db0",
+		words: []uint32{0x911E8108}},
+	{addr: 0x1B41B2640, cpuSubcache: ".13", always: true, padCPU: true, sum: "1239d82441fbff8dac609ced4f401f6f5aba694f4442a062fb46c0ca8a689db0",
+		words: []uint32{0x911E8108}},
+	// H264SW (24B156): a non-reference B picture can repeat the preceding reference's
+	// frame_num in some streams. With gaps enabled, treating that as a full wrap fills
+	// the reference list with missing pictures and turns subsequent frames green (#2139).
+	// H.264 8.2.5.2 excludes both PrevRefFrameNum and its modular successor. For frames,
+	// branch to the field path's equality check before the common successor check
+	// (cbz w8, 0x2460E7C54). Genuine gaps still take the usual path.
+	{addr: 0x2460E7C48, cpuSubcache: ".44", always: true, sum: "9b8402508b5fcaa482a2300aacc7bbe77762bd698de8c86b7de0ea0d67b7511c",
+		words: []uint32{0x34000068}},
 	// WeatherUI: WeatherConditionBackgroundModel.canShowAnimatedBackground
 	// takes its disabled path. Weather keeps the gradient instead of submitting
 	// a VFXLoadRequest. Removal requests still reach executeRequests: after
@@ -236,6 +263,15 @@ var codePatches = []codePatch{
 		words: []uint32{0xD00DE828, 0xF9468500}},
 	{addr: layeredIconPC, phone: true, sum: "cbd3a71db7e0779fa7444a14bd29b2471c807d579adf0220b5f9013ff69ca85d",
 		words: layeredIconCache()},
+	// CMCapture (24B156): cameracaptured unconditionally calls FigCapturePreloadShaders on
+	// startup, whose background block invokes PrewarmThreadSafeSBPs to dlopen Apple-ISP
+	// VideoProcessor bundles (VIS, NRF, SDOF, Disparity, SmartStyle, CMImaging) and compile
+	// thousands of unused compute pipelines through gpu-host during boot. Skip the call
+	// (nop) while keeping the rest of the block so sDeferredShaderCacheCopySemaphore and
+	// gShaderPreloadingCompleted still finish cleanly; shaders Camera2 actually uses compile
+	// lazily when Camera opens.
+	{addr: 0x1B0929CE8, phone: true, sum: "0c5825e6a2d28ff5a0950f788d54e955d6352bf5541c68fdc7a337a6100639c0",
+		words: []uint32{0xD503201F}},
 }
 
 const posterPC = 0x222D56470
@@ -806,6 +842,59 @@ var duoCodePatches = []codePatch{
 	// mov w0, #-1 sentinel path instead of aborting SpringBoard on iPhone Duo.
 	{addr: 0x1843E43F8, keepWithGPU: true, sum: "8da6186206955c8cccab76d3460fa50a6e27dfd28a93c384b3ce2785c8b0e30e",
 		words: []uint32{0xD503201F}},
+	// QuartzCore CA::OGL::PathRasterizer::begin: swap rotated surface dimensions when bit 10 of
+	// surface->flags ([x12, #0x13c]) is set so rotated targets keep accurate scanline bounds.
+	{addr: 0x1843D6EE4, keepWithGPU: true, sum: "14e245e661743c11065923fe833a60753c6e23ce17deda190c62c9ca69d1e3a0",
+		words: []uint32{0x7942798C, 0x3650004C, 0x0EA00863, 0x0E21D863, 0x0F03F645, 0x2E23FCA4}},
+	// FrontBoardServices _FBSSnapshot: request standard 8-bit gamut (mov w2, #0) instead of wide
+	// two-plane 'b3a8' surfaces so PosterBoard wallpaper previews and switcher snapshots render.
+	{addr: 0x1A7C6C770, keepWithGPU: true, sum: "1e30ca8f9b771c2ac76d416391fe1abe6face628dbea9e76339411707d7e1252",
+		words: []uint32{0x52800002}},
+	// PhotosFormats +[PFParallaxAssetResource saveImage:toURL:error:]: load UTTypePNG GOT
+	// (0x1E01150B0) instead of UTTypeHEIC (0x1E0114F88) so photo poster proxies save without HEVC.
+	{addr: 0x1B39DD7A8, keepWithGPU: true, sum: "6fc83cffb282eb52cae9fbe22971d17cfbb92131d48c45dd26dde29c819b1119",
+		words: []uint32{0x901639C8, 0xF9405908}},
+	// PosterBoardServices PRSCodableImage: load UTTypePNG GOT (0x1E01150B0) instead of UTTypeHEIC.
+	{addr: 0x1C5546904, keepWithGPU: true, sum: "4669a6f329320bb85742720bbcdbfa39b71c182e644d20f81aab0f069e2096fe",
+		words: []uint32{0xF00D5E68, 0xF9405908}},
+	// SpringBoardHome -[SBHIconModel _setupLibrary]: load SBHIconLibraryPredicateQueryEngine
+	// (GOT 0x1E1839878) instead of SBHIconLibrarySpotlightQueryEngine (0x1E1839898) for App Library.
+	{addr: 0x1C4FA2B9C, keepWithGPU: true, sum: "f5fcaaebc3f34722857e77e98d5347642b02a7563a0199647523134d252ce89e",
+		words: []uint32{0xF00E44A8, 0xF9443D00}},
+	// IconServices ISShouldSkipCacheForIcon (24B91034): allow caching Clock and Calendar base
+	// layered icons so Liquid Glass icon layers render properly on the Home Screen.
+	{addr: duoLayeredIconPC, keepWithGPU: true, sum: "d26aed5391c6a3fb0da6ee2941088623067c44f5e2f7bc1a30a3e4fb778f7f9a",
+		words: duoLayeredIconCache()},
+}
+
+const duoLayeredIconPC = 0x1C1606880
+
+func duoLayeredIconCache() []uint32 {
+	var w []uint32
+	pc := func() uint64 { return duoLayeredIconPC + 4*uint64(len(w)) }
+	emit := func(words ...uint32) { w = append(w, words...) }
+	call := func(a uint64) { emit(branch(pc(), a) | 0x80000000) }
+
+	emit(0xAA1303E0)                                   // x19 holds the icon
+	call(0x1C80FED30)                                  // objc_opt_class
+	emit(adrpAdd(pc(), 8, 0x1EE9D07D0))                // ISLayeredIcon
+	emit(0xEB08001F)                                   // cmp x0, x8
+	emit(0x54000001 | uint32((0x1C16068E0-pc())/4)<<5) // b.ne: use cache
+	emit(0xAA1303E0)
+	emit(adrpAdd(pc(), 1, 0x1F5AEC4A8)) // typeIdentifier
+	call(0x1C8000800)                   // objc_msgSend
+	call(0x1C80FC570)                   // objc_claimAutoreleasedReturnValue
+	emit(0xAA0003F4)                    // x20 is released by the existing tail
+	emit(cbz64(pc(), 20, 0x1C16068E8))  // no type: skip cache
+	emit(adrpAdd(pc(), 2, 0x1E6FB3758)) // com.apple.application-icon.clock.base
+	call(0x1C80047D0)                   // compare:
+	emit(cbz64(pc(), 0, 0x1C16068D4))   // equal: skip the second comparison
+	emit(0xAA1403E0)
+	emit(adrpAdd(pc(), 2, 0x1E867AF68)) // com.apple.application-icon.calendar.base
+	call(0x1C80047D0)
+	emit(0xF100001F, 0x1A9F07F5) // cmp x0, #0; cset w21, ne
+	emit(branch(pc(), 0x1C16068EC))
+	return w
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
@@ -998,6 +1087,10 @@ const padCacheUUID = "a9b5c49dec3a39079f126fb734da05a1"
 const cpuFile = "idroid-cpu"
 const cpuAppsFile = "idroid-cpu-apps"
 
+// For what a system needs with a GPU as well: the patches ikernel makes in each process's own
+// copy of the cache on iOS, whatever draws the window server (kernel/loader.cpp).
+const alwaysFile = "idroid-always"
+
 // Also runs on an existing install from fwprep job. Only read the
 // subcaches the overlay uses, and never rebase or modify them.
 func saveCPUOverlay(dir string) error {
@@ -1017,9 +1110,21 @@ func saveCPUOverlay(dir string) error {
 		return nil
 	}
 	if id == phoneCacheUUID {
-		return errors.Join(saveCPUFile(main, dir, id, cpuFile), saveCPUFile(main, dir, id, cpuAppsFile))
+		return errors.Join(saveCPUFile(main, dir, id, cpuFile), saveCPUFile(main, dir, id, cpuAppsFile),
+			saveCPUFile(main, dir, id, alwaysFile))
 	}
-	return saveCPUFile(main, dir, id, cpuFile)
+	return errors.Join(saveCPUFile(main, dir, id, cpuFile), saveCPUFile(main, dir, id, alwaysFile))
+}
+
+// The file a patch with cpuSubcache goes to.
+func overlayFile(p codePatch) string {
+	switch {
+	case p.always:
+		return alwaysFile
+	case p.cpuApp:
+		return cpuAppsFile
+	}
+	return cpuFile
 }
 
 func saveCPUFile(main, dir, id, name string) error {
@@ -1027,7 +1132,7 @@ func saveCPUFile(main, dir, id, name string) error {
 	var out strings.Builder
 	fmt.Fprintf(&out, "uuid %s\n", id)
 	for _, p := range codePatches {
-		if p.cpuSubcache == "" || (id == padCacheUUID && !p.padCPU) || p.cpuApp != (name == cpuAppsFile) {
+		if p.cpuSubcache == "" || (id == padCacheUUID && !p.padCPU) || overlayFile(p) != name {
 			continue
 		}
 		if err := checkCPUCode(main+p.cpuSubcache, p); err != nil {
@@ -1360,7 +1465,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-10\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: PathRasterizer rotated surface size & disable rotated Metal render targets; 10: Duo CASecureIndicatorLayer fallback without ExclaveOS SILManagerAssets
+	phoneCachePatchVersion = "phone-12\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: PathRasterizer rotated surface size & disable rotated Metal render targets; 11: Duo CASecureIndicatorLayer fallback & 24B91034 patches
 )
 
 func refreshCachePatches(root string) error {

@@ -1780,6 +1780,8 @@ int main() {
           "io_match_notify returns false after iterator port released");
     ipc::port_destruct(wake, 0, 0);
     ipc::port_destruct(reg_reply, 0, 0);
+  }
+
   // Overflow the timer list. The tail must still fire while it doesn't fit, then
   // survive a rebuild, including when it is unarmed during that scan.
   {

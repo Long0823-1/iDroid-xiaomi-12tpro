@@ -117,10 +117,14 @@ func syncPackageJobs(root string, enable bool) error {
 	if err != nil {
 		return fmt.Errorf("read launchd.plist: %w", err)
 	}
-	// Before every boot, and on most systems there is nothing to take out: a cache without
-	// the keys' first part has no package job. A binary property list stores a string as it
-	// is written, or as UTF-16 where a job's file name has other than ASCII characters.
-	if !enable && !bytes.Contains(raw, []byte(packageJobKey)) && !bytes.Contains(raw, utf16BE(packageJobKey)) {
+	// Before every boot, and on most systems there are no package jobs to add or remove:
+	// a cache without the keys' prefix has no package job. A binary property list stores
+	// a string as ASCII, or as UTF-16BE when a job's file name has non-ASCII characters.
+	var found map[string]map[string]any
+	if enable {
+		found = packageJobs(root)
+	}
+	if len(found) == 0 && !bytes.Contains(raw, []byte(packageJobKey)) && !bytes.Contains(raw, utf16BE(packageJobKey)) {
 		return nil
 	}
 	var doc map[string]any
@@ -148,8 +152,7 @@ func syncPackageJobs(root string, enable bool) error {
 	}
 
 	want := map[string]any{}
-	if enable {
-		found := packageJobs(root)
+	if len(found) > 0 {
 		keys := make([]string, 0, len(found))
 		for key := range found {
 			keys = append(keys, key)
@@ -195,8 +198,8 @@ func syncPackageJobs(root string, enable bool) error {
 	if err != nil {
 		return fmt.Errorf("marshal launchd.plist: %w", err)
 	}
-	if err := writeFileAtomic(cachePath, out); err != nil {
-		return fmt.Errorf("write launchd.plist: %w", err)
+	if err := writeLaunchdCache(cachePath, out); err != nil {
+		return err
 	}
 	return nil
 }
@@ -223,4 +226,99 @@ func ownerOf(owner, label string) string {
 func machServices(job map[string]any) map[string]any {
 	services, _ := job["MachServices"].(map[string]any)
 	return services
+}
+
+// The daemons tweaks ask to be loaded into. A tweak is a library in
+// /var/jb/usr/lib/TweakInject with a property list beside it whose Filter says where it
+// goes: Bundles (SpringBoard and the apps, where ikernel loads the injector anyway) or
+// Executables, by name. Those names are listed here before the boot, one a line, for
+// ikernel (proc.cpp, load_tweak_daemons): it has no reader of property lists, and loads the
+// injector into no daemon that no tweak asks for.
+const tweakDaemonsPath = "System/Library/Caches/idroid/tweak-daemons"
+
+// As many as ikernel keeps, of names as long as it keeps.
+const (
+	tweakDaemonsMax     = 64
+	tweakDaemonNameSize = 48
+)
+
+func tweakDaemons(root string) []string {
+	seen := map[string]bool{}
+	for _, dir := range []string{"usr/lib/TweakInject", "Library/MobileSubstrate/DynamicLibraries"} {
+		dir = filepath.Join(root, "private/var/jb", dir)
+		entries, err := os.ReadDir(dir) // (the second is a link to the first where the app has made it one)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			name, ok := strings.CutSuffix(e.Name(), ".plist")
+			if !ok {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(dir, name+".dylib")); err != nil {
+				continue
+			}
+			st, err := os.Stat(filepath.Join(dir, e.Name()))
+			if err != nil || !st.Mode().IsRegular() || st.Size() > packageJobMaxSize {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
+			if err != nil {
+				continue
+			}
+			var doc map[string]any
+			if _, err := plist.Unmarshal(raw, &doc); err != nil {
+				fmt.Printf("tweak %s: its filter is not a property list: %v\n", name, err)
+				continue
+			}
+			filter, _ := doc["Filter"].(map[string]any)
+			executables, _ := filter["Executables"].([]any)
+			for _, x := range executables {
+				exe, _ := x.(string)
+				if exe == "" || strings.ContainsAny(exe, "/\n") || len(exe) >= tweakDaemonNameSize ||
+					exe == "launchd" || strings.HasPrefix(exe, "idroid-") {
+					continue
+				}
+				if !seen[exe] {
+					fmt.Printf("tweak %s: asks for %s\n", name, exe)
+				}
+				seen[exe] = true
+			}
+		}
+	}
+	names := make([]string, 0, len(seen))
+	for name := range seen {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	if len(names) > tweakDaemonsMax {
+		fmt.Printf("tweaks ask for %d daemons: only the first %d are listed\n", len(names), tweakDaemonsMax)
+		names = names[:tweakDaemonsMax]
+	}
+	return names
+}
+
+// syncTweakDaemons writes that list (enable), or removes it.
+func syncTweakDaemons(root string, enable bool) error {
+	path := filepath.Join(root, tweakDaemonsPath)
+	var want []byte
+	if enable {
+		if names := tweakDaemons(root); len(names) > 0 {
+			want = []byte(strings.Join(names, "\n") + "\n")
+		}
+	}
+	have, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if string(have) == string(want) && (err == nil) == (want != nil) {
+		return nil
+	}
+	if want == nil {
+		return os.Remove(path)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(path, want)
 }

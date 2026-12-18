@@ -83,7 +83,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             applyRate(effectiveHz(saver));
         }
     };
-    private final float defaultAspect;
+    private volatile float defaultAspect;
     /**
      * A watch: its panel is small, as a watch's is, with round corners, in a case (WatchCase).
      * It is drawn a whole number of times its own pixels, the most that leaves WATCH_FILL of
@@ -513,8 +513,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         draw();
     }
 
-    /** A new boot: the failure the last one ended with goes. */
-    void clearFailure() {
+    /** A reconnect keeps the current frame baseline unless a failure was covering the panel. */
+    void clearFailure(boolean reset) {
+        if (!reset && !failed) return;
         layerFramesAtBoot = DisplayLink.frames();
         requestedHz = 0;  // the last boot's rate goes with it: the new guest reports its own
         failed = false;
@@ -585,6 +586,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         cancelTouches();
         portraitLocked = locked;
         syncRotation();
+    }
+
+    /** Updates fallback aspect ratio, rotation transform, and guest HID orientation on live Duo fold/unfold. */
+    void onDuoFoldChanged(boolean folded) {
+        if (watch || mac) return;
+        cancelTouches();
+        defaultAspect = Device.duoAspect(getContext());
+        laidOutSize = 0;
+        syncRotation();
+        if (!folded) resyncOrientation();
     }
 
     private int updateQuarterTurns(int width, int height) {
@@ -2181,11 +2192,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                         ? screen.width() / screen.height() : defaultAspect;
                 u = clamp01(ExternalTrackpad.normalizeX(px, vw, vh, panelAspect));
                 v = clamp01(ExternalTrackpad.normalizeY(py, vw, vh, panelAspect));
-                q = 0;
+                q = quarterTurns;
             } else {
-                float sw = screen.width(), sh = screen.height();
-                u = sw > 0f ? clamp01((px - screen.left) / sw) : 0.5f;
-                v = sh > 0f ? clamp01((py - screen.top) / sh) : 0.5f;
+                if (screen.width() <= 0 || screen.height() <= 0) return -1;
+                u = clamp01((px - screen.left) / screen.width());
+                v = clamp01((py - screen.top) / screen.height());
                 q = quarterTurns;
             }
         }
@@ -2198,6 +2209,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return q & 3;
     }
 
+    /** Maps each sample directly into this finger's portrait panel coordinates. */
     private void send(long nanos, int finger, int phase, float px, float py) {
         float[] pt = new float[2];
         if (mapToPanel(px, py, pt) < 0) return;

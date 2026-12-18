@@ -61,6 +61,32 @@ class DisplayOut {
   ANativeWindow* window() const { return window_; }
   uint32_t width() const { return width_; }
   uint32_t height() const { return height_; }
+
+  // Dynamically replaces the AImageReader and Vulkan swapchain window when a multi-display
+  // guest (e.g. iPhone Duo folding between 1878x2670 and 1398x2034) switches active scanout size.
+  bool resize(uint32_t width, uint32_t height) {
+    if (!width || !height) return false;
+    uint32_t prev_w = 0, prev_h = 0;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      if (width == width_ && height == height_) return true;
+      prev_w = width_;
+      prev_h = height_;
+      width_ = width;
+      height_ = height;
+    }
+    if (replace_reader()) {
+      say_("the display: resized image reader %ux%u -> %ux%u", prev_w, prev_h, width, height);
+      return true;
+    }
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      width_ = prev_w;
+      height_ = prev_h;
+    }
+    say_("the display: failed to resize image reader %ux%u -> %ux%u", prev_w, prev_h, width, height);
+    return false;
+  }
   int64_t display_period_ns() const { return display_period_ns_.load(std::memory_order_relaxed); }
 
   // Whether the app shows what is presented now.
@@ -152,8 +178,10 @@ class DisplayOut {
         discard = reader_;
         reader_ = next;
         held_.clear();  // AImageReader_delete also deletes each acquired image.
+        sent_.clear();  // Re-announce fresh reader buffers to the app cache.
         retired_ = false;
         sync_gate_locked();
+        image_released_.notify_all();
       }
       drop = take_fallback_buffers_locked(discard);
     }

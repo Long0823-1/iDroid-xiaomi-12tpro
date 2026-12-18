@@ -184,6 +184,8 @@
 
     <!-- 设置（SettingsActivity），长按 App 图标进入。 -->
     <string name="settings_title">设置</string>
+<string name="settings_search_hint">搜索设置项</string>
+<string name="settings_search_empty">没有匹配的设置项</string>
     <string name="settings_version">版本 %1$s</string>
     <string name="settings_update">检查更新</string>
     <string name="settings_beta">接收测试版</string>
@@ -196,6 +198,11 @@
     <string name="settings_language_guest">客体系统语言</string>
     <string name="settings_language_guest_system">跟随 Android</string>
     <string name="settings_language_guest_note">客体系统将在下次启动时使用此语言。</string>
+    <string name="settings_appearance">外观</string>
+    <string name="settings_theme">主题模式</string>
+    <string name="theme_system">跟随系统</string>
+    <string name="theme_light">浅色</string>
+    <string name="theme_dark">深色</string>
     <string name="settings_device">设备</string>
     <string name="settings_cat_display">显示与图形</string>
     <string name="settings_cat_controls">导航与输入</string>
@@ -391,10 +398,10 @@
     <string name="settings_sileo_downloading">正在下载 Sileo 和 Procursus 引导环境… %1$d%%</string>
     <string name="settings_sileo_download_failed">无法下载 Sileo 和 Procursus 引导环境，Sileo 保持关闭。\n\n%1$s</string>
     <string name="settings_tweaks">启用插件注入</string>
-    <string name="settings_tweaks_detail">下次启动时将已安装的插件加载到 SpringBoard 和客体应用</string>
+    <string name="settings_tweaks_detail">下次启动时将已安装的插件加载到 SpringBoard、客体应用及插件指定的系统守护进程</string>
     <string name="settings_tweaks_confirm">启用插件注入？</string>
     <string name="settings_tweaks_enable">启用注入</string>
-    <string name="settings_tweaks_warning">默认关闭。此设置在下次启动时生效，且仅在安装了兼容的注入器和插件后才会加载插件。插件在 SpringBoard 和客体应用中运行，可读取或修改客体数据，也可能导致崩溃或无法启动。请只安装可信且兼容此 iOS 版本的插件。\n\nSpringBoard 连续崩溃后，iDroid 会尝试不加载插件启动并显示安全模式提醒；此措施无法解决所有故障。若需恢复，请关闭此开关并重启客体系统，再到 Sileo 中移除有问题的插件。关闭开关不会卸载软件包或撤销其改动。</string>
+    <string name="settings_tweaks_warning">默认关闭。此设置在下次启动时生效，且仅在安装了兼容的注入器和插件后才会加载插件。插件在 SpringBoard、客体应用及其指定的系统守护进程中运行，可读取或修改客体数据，也可能导致崩溃或无法启动。请只安装可信且兼容此 iOS 版本的插件。\n\nSpringBoard 连续崩溃后，iDroid 会尝试不加载插件启动并显示安全模式提醒；此措施无法解决所有故障。若需恢复，请关闭此开关并重启客体系统，再到 Sileo 中移除有问题的插件。关闭开关不会卸载软件包或撤销其改动。</string>
     <string name="running_notification_channel">iDroid 运行状态</string>
     <string name="running_notification_text">正在运行</string>
     <string name="running_notification_stop">停止</string>

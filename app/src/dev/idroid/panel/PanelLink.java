@@ -166,7 +166,11 @@ final class PanelLink {
             }
         }
         if (refresh) sensors.refreshOrientation();
-        sendInput(true, nanos, packet(trackpad ? TRACKPAD : TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
+        synchronized (queueLock) {
+            if (!running || socket == null) return;
+            outbox.enqueueTouch(nanos, trackpad ? TRACKPAD : TOUCH, finger, phase, x, y);
+            queueLock.notify();
+        }
     }
 
     /** An Apple Pencil stylus pose and sample (hostlink.h), taken at `nanos` of the monotonic clock. */
@@ -272,6 +276,37 @@ final class PanelLink {
         if (link != null) link.fold(folded);
     }
 
+    /**
+     * Delivers a foldable hinge transition ('IDFD') to ikernel immediately, using the active
+     * PanelLink when MainActivity is connected or a short-lived one-shot socket connection when
+     * toggled from the ongoing notification while MainActivity is stopped in the background.
+     */
+    static void deliverFold(android.content.Context c, boolean folded) {
+        PanelLink link = active;
+        if (link != null) {
+            synchronized (link.queueLock) {
+                if (link.running && link.socket != null) {
+                    link.outbox.enqueueInput(false, 0,
+                            packet(FOLD).putInt(folded ? 1 : 0).putFloat(folded ? 0f : 180f)
+                                    .putInt(0).putInt(0).array());
+                    link.queueLock.notify();
+                    return;
+                }
+            }
+        }
+        File sock = socketPath(c);
+        if (!sock.exists()) return;
+        try (HostSocket s = HostSocket.connect(sock)) {
+            ByteBuffer payload = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
+            payload.putInt(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0);
+            payload.putInt(FOLD).putInt(folded ? 1 : 0).putFloat(folded ? 0f : 180f).putInt(0).putInt(0);
+            OutputStream out = s.getOutputStream();
+            out.write(payload.array());
+            out.flush();
+        } catch (IOException ignored) {
+        }
+    }
+
     /** A wheel's turn (a watch's Digital Crown), in a scroll event's units. */
     void wheel(float turn) {
         wheel(turn, 0f);
@@ -345,9 +380,11 @@ final class PanelLink {
     private void readLoop() {
         ByteBuffer cursorPixels = null;
         byte[] header = new byte[16];
+        int attempt = 0;
         while (running) {
             boolean notified = false;
             try (HostSocket s = HostSocket.connect(path)) {
+                attempt = 0;
                 synchronized (this) {  // a new server has no time for the touches yet
                     if (!running) break;
                     active = this;
@@ -426,7 +463,7 @@ final class PanelLink {
                 if (notified) listener.onConnection(this, false);
             }
             try {
-                Thread.sleep(500);
+                Thread.sleep(BootWait.retryDelayMs(attempt++, 500));
             } catch (InterruptedException e) {
                 return;
             }

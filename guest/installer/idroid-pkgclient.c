@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Caller-authenticated client helper staged as Sileo.app/giveMeRoot and as the
-// direct Sileo reboot/respring helpers (/var/jb/usr/bin/{sbreload,ldrestart,launchctl}
+// direct Sileo reboot/respring helpers (/var/jb/usr/bin/{sbreload,ldrestart,launchctl,uicache}
 // and /var/jb/sbin/reboot).
 //
 // When invoked by Sileo.app/Sileo, forwards the request over /private/var/idroid/pkgd.sock
@@ -73,6 +73,7 @@ static int is_direct_reboot_helper(const char *self_real) {
   return strcmp(self_real, "/private/var/jb/usr/bin/sbreload") == 0 ||
          strcmp(self_real, "/private/var/jb/usr/bin/ldrestart") == 0 ||
          strcmp(self_real, "/private/var/jb/usr/bin/launchctl") == 0 ||
+         strcmp(self_real, "/private/var/jb/usr/bin/uicache") == 0 ||
          strcmp(self_real, "/private/var/jb/sbin/reboot") == 0;
 }
 
@@ -107,6 +108,10 @@ static void kill_userspace_as_root(void) {
 static int run_direct_reboot_as_root(const char *self_real, int argc, char **argv) {
   const char *base = strrchr(self_real, '/');
   base = base ? base + 1 : self_real;
+  if (strcmp(base, "uicache") == 0) {
+    // idroid-installd registers /var/jb/Applications after dpkg/apt completes.
+    return 0;
+  }
   if (strcmp(base, "launchctl") == 0) {
     if (argc >= 2 && strcmp(argv[1], "reboot") == 0) {
       kill_userspace_as_root();
