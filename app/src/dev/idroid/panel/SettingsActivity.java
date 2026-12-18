@@ -1257,18 +1257,22 @@ public final class SettingsActivity extends Activity {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             String key = SileoBootstrap.ENABLED + current.model;
             java.io.File home = Kernel.home(this);
+            java.io.File guestRoot = new java.io.File(home, "root");
             // Neither is in the APK: the setting is on once they are installed or downloaded.
-            boolean sileoThere = SileoBootstrap.isInstalled(new java.io.File(home, "root"))
-                    || SileoDownload.ready(SileoDownload.dir(home));
-            boolean sileoOn = sileoThere && prefs.getBoolean(key, false);
+            boolean sileoInstalled = SileoBootstrap.isInstalled(guestRoot);
+            boolean sileoThere = sileoInstalled || SileoDownload.ready(SileoDownload.dir(home));
+            boolean sileoOn = sileoThere && Kernel.isSileoEnabled(prefs, current, home, guestRoot);
             String tweaksKey = SileoBootstrap.TWEAKS_ENABLED + current.model;
-            boolean tweaksOn = sileoOn && prefs.getBoolean(tweaksKey, false);
+            boolean tweaksOn = Kernel.isTweaksEnabled(prefs, current, guestRoot, sileoOn);
+            SileoBootstrap.syncRuntimeMarkers(guestRoot, sileoOn && sileoInstalled, tweaksOn && sileoInstalled);
             LinearLayout jbGroup = group(null);
             ui.switchRow(jbGroup, getString(R.string.settings_sileo),
                     getString(R.string.settings_sileo_detail), sileoOn,
                     (button, checked) -> {
                         if (!checked) {
                             prefs.edit().putBoolean(key, false).putBoolean(tweaksKey, false).apply();
+                            SileoBootstrap.syncRuntimeMarkers(guestRoot, false, false);
+                            GuestFiles.ensureFallbackShell(guestRoot, false);
                             button.post(this::render);
                             return;
                         }
@@ -1280,6 +1284,14 @@ public final class SettingsActivity extends Activity {
                                 .setPositiveButton(R.string.settings_sileo_enable, (dialog, which) -> {
                                     if (sileoThere) {
                                         prefs.edit().putBoolean(key, true).apply();
+                                        boolean nextTweaks = Kernel.isTweaksEnabled(prefs, current, guestRoot, true);
+                                        if (sileoInstalled) {
+                                            try {
+                                                SileoBootstrap.installOrRefresh(null, guestRoot, true, GuestFiles::setGuestMode);
+                                            } catch (java.io.IOException ignored) { }
+                                            GuestFiles.ensureFallbackShell(guestRoot, true);
+                                            SileoBootstrap.syncRuntimeMarkers(guestRoot, true, nextTweaks);
+                                        }
                                         render();
                                     } else {
                                         downloadSileo(home, prefs, key);
@@ -1292,6 +1304,7 @@ public final class SettingsActivity extends Activity {
                         (button, checked) -> {
                             if (!checked) {
                                 prefs.edit().putBoolean(tweaksKey, false).apply();
+                                SileoBootstrap.syncRuntimeMarkers(guestRoot, sileoInstalled, false);
                                 return;
                             }
                             button.setChecked(false);
@@ -1301,6 +1314,7 @@ public final class SettingsActivity extends Activity {
                                     .setNegativeButton(android.R.string.cancel, null)
                                     .setPositiveButton(R.string.settings_tweaks_enable, (dialog, which) -> {
                                         prefs.edit().putBoolean(tweaksKey, true).apply();
+                                        SileoBootstrap.syncRuntimeMarkers(guestRoot, sileoInstalled, sileoInstalled);
                                         render();
                                     }).show();
                         });

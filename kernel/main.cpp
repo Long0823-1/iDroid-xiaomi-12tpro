@@ -214,7 +214,10 @@ int main(int argc, char** argv) {
          static_cast<unsigned long long>(files.rlim_cur), static_cast<unsigned long long>(was.rlim_cur),
          files.rlim_cur <= fileport::kPrivate ? ": too few for fileports" : "");
   threads::qos_nice_init();
-  if (scratch) path::set_shm_parent(scratch);
+  if (scratch) {
+    path::set_shm_parent(scratch);
+    proc::g_ignore_host_markers = true;
+  }
   path::set_root(root);
   if (android_storage) path::set_android_storage(android_storage);
   if (display) {

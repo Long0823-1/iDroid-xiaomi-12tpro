@@ -1368,7 +1368,7 @@ static void test_keystore() {
     put64(req, 0);  // ool_out
     return ask(2865, static_cast<uint32_t>(conn), req, payload, mig::Kobj::kIoConnect);
   };
-  const std::string sls("\x31\x0a\x30\x08\x0c\x03sls\x02\x01\x03", 12);
+  const std::string sls("\x31\x15\x30\x08\x0c\x03sls\x02\x01\x03\x30\x09\x0c\x02ss\x02\x03\x00\xc0\x06", 23);
   std::string p17, p35;
   expect("AppleKeyStore device state", call(17, 64, &p17), 0);
   expect("AppleKeyStore device state is sls=3", inbandFrom(p17) == sls, 1);
@@ -2240,6 +2240,8 @@ int main() {
     if (idPl2.size() >= 8) memcpy(&entryId2, idPl2.data(), 8);
     expect("reattach assigns fresh IORegistryEntryID", (entryId2 > entryId1) ? 1 : 0, 1);
     iokit::set_hardware_keyboard(false);
+  }
+
   // IOSurfaceRoot selector 0 surface_props() parsing of IOSurfacePlaneExtendedPixelsOn*.
   {
     std::string matchSurf;

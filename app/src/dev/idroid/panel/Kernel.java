@@ -62,6 +62,41 @@ final class Kernel {
         return new File(home(c), "root/sbin/launchd").exists();
     }
 
+    static boolean isSileoEnabled(android.content.SharedPreferences prefs, Device device,
+            File home, File root) {
+        if (!device.ios()) return false;
+        String key = SileoBootstrap.ENABLED + device.model;
+        boolean ready = SileoBootstrap.isInstalled(root)
+                || (home != null && SileoDownload.ready(SileoDownload.dir(home)));
+        boolean hasKey = prefs.contains(key);
+        boolean hasLegacy = prefs.contains(SileoBootstrap.LEGACY_ENABLED);
+        boolean enabled = SileoBootstrap.resolveSileoEnabled(
+                hasKey, prefs.getBoolean(key, false),
+                hasLegacy, prefs.getBoolean(SileoBootstrap.LEGACY_ENABLED, false),
+                ready);
+        if (ready && !hasKey) {
+            prefs.edit().putBoolean(key, enabled).apply();
+        }
+        return enabled;
+    }
+
+    static boolean isTweaksEnabled(android.content.SharedPreferences prefs, Device device,
+            File root, boolean sileoEnabled) {
+        if (!sileoEnabled || !device.ios()) return false;
+        String key = SileoBootstrap.TWEAKS_ENABLED + device.model;
+        boolean hasKey = prefs.contains(key);
+        boolean hasLegacy = prefs.contains(SileoBootstrap.LEGACY_TWEAKS_ENABLED);
+        boolean enabled = SileoBootstrap.resolveTweaksEnabled(
+                true,
+                hasKey, prefs.getBoolean(key, false),
+                hasLegacy, prefs.getBoolean(SileoBootstrap.LEGACY_TWEAKS_ENABLED, false),
+                root);
+        if (!hasKey && enabled) {
+            prefs.edit().putBoolean(key, true).apply();
+        }
+        return enabled;
+    }
+
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
         if (shuttingDown) return State.FAILED;
@@ -102,6 +137,16 @@ final class Kernel {
             if ((current.ios() || current == Device.MAC) && video == null)
                 video = VideoDecoderLink.reattach(home(c));
             if (current.ios()) {
+                if (!safe) {
+                    File reattachHome = home(c);
+                    File reattachRoot = new File(reattachHome, "root");
+                    android.content.SharedPreferences panelPrefs =
+                            c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+                    boolean sileoNow = isSileoEnabled(panelPrefs, current, reattachHome, reattachRoot)
+                            && SileoBootstrap.isInstalled(reattachRoot);
+                    boolean tweaksNow = isTweaksEnabled(panelPrefs, current, reattachRoot, sileoNow);
+                    SileoBootstrap.syncRuntimeMarkers(reattachRoot, sileoNow, tweaksNow);
+                }
                 final int reattachBoot;
                 synchronized (bootLock) {
                     reattachBoot = ++generation;
@@ -161,8 +206,7 @@ final class Kernel {
         File root = new File(home, "root");
         android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
         boolean camera = !device.ios() || (!safe && CameraLink.isEnabled(c, device));
-        boolean sileoSetting = !safe && device.ios()
-                && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
+        boolean sileoSetting = !safe && isSileoEnabled(panelPrefs, device, home, root);
         PhoneDisplay display = null, lighter = null;
         String macPanelSpec = null;
         if (device == Device.PHONE) {
@@ -209,7 +253,8 @@ final class Kernel {
             }
         }
         boolean sileo = sileoSetting && SileoBootstrap.isInstalled(root);
-        boolean tweaks = sileo && panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED + device.model, false);
+        boolean tweaks = !safe && isTweaksEnabled(panelPrefs, device, root, sileo);
+        if (device.ios()) SileoBootstrap.syncRuntimeMarkers(root, sileo, tweaks);
         if (sileo && !extra.contains("--sileo")) cmd.add("--sileo");
         if (tweaks && !extra.contains("--tweaks")) cmd.add("--tweaks");
         if (device == Device.MAC) {

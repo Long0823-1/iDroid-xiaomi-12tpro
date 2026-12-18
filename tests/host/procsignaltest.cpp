@@ -6,6 +6,9 @@
 
 namespace idroid {
 bool guest_signal_is_caught(int) { return false; }
+namespace ipc {
+void task_destroy(int, int32_t) {}
+}  // namespace ipc
 }
 
 namespace p = idroid::proc;

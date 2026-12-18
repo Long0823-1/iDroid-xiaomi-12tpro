@@ -245,6 +245,11 @@ extern bool g_guest_env_all[16];
 extern int g_nguest_env;
 extern bool g_sileo_enabled;  // read-only boot decision for the installer
 extern bool g_tweaks_enabled;
+extern bool g_ignore_host_markers;
+void set_sileo_enabled(bool enabled);
+void set_tweaks_enabled(bool enabled);
+bool sileo_active();
+bool tweaks_active();
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
 // added to the environment of every program.
 extern const char* g_panel_env;

@@ -70,6 +70,47 @@ final class GuestFiles {
             // Not to be tried again at every boot: Settings shows it off and downloads again.
             if (!SileoBootstrap.isInstalled(root)) SileoDownload.reject(downloads);
         }
+        ensureFallbackShell(root, enableSileo && SileoBootstrap.isInstalled(root));
+    }
+
+    static void ensureFallbackShell(File root, boolean active) {
+        File helper = new File(root, "usr/libexec/idroid-sh");
+        if (helper.exists()) chmodBestEffort(helper, 0755);
+        File binSh = new File(root, "bin/sh");
+        if (!active) {
+            try {
+                if (java.nio.file.Files.isSymbolicLink(binSh.toPath())
+                        && "/var/jb/bin/sh".equals(android.system.Os.readlink(binSh.getPath()))) {
+                    binSh.delete();
+                }
+            } catch (android.system.ErrnoException ignored) {
+            }
+            return;
+        }
+        if (!helper.exists()) return;
+        File jbBin = new File(root, "private/var/jb/bin");
+        jbBin.mkdirs();
+        for (String name : new String[] {"sh", "bash"}) {
+            File dst = new File(jbBin, name);
+            if (!java.nio.file.Files.exists(dst.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                File usrCand = new File(root, "private/var/jb/usr/bin/" + name);
+                String target = usrCand.exists() ? ("/var/jb/usr/bin/" + name) : "/usr/libexec/idroid-sh";
+                try {
+                    android.system.Os.symlink(target, dst.getPath());
+                } catch (android.system.ErrnoException e) {
+                    Log.w(TAG, "cannot link fallback shell " + dst, e);
+                }
+            }
+        }
+        File rootBin = new File(root, "bin");
+        rootBin.mkdirs();
+        if (!java.nio.file.Files.exists(binSh.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                android.system.Os.symlink("/var/jb/bin/sh", binSh.getPath());
+            } catch (android.system.ErrnoException e) {
+                Log.w(TAG, "cannot link /bin/sh", e);
+            }
+        }
     }
 
     private static void chmodBestEffort(File f, int mode) {
