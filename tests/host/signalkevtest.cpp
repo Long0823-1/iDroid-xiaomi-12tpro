@@ -55,6 +55,7 @@ void set_signal_watched(bool) {}
 uint32_t watch_signal(int32_t) { return 0; }
 bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; }
 bool poll_children() { return false; }
+bool has_recent_kill() { return false; }
 }  // namespace proc
 
 namespace threads {
