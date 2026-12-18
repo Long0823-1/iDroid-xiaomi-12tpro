@@ -20,16 +20,25 @@
 extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 extern int proc_listpids(uint32_t type, uint32_t typeinfo, void *buffer, int buffersize);
 
-@interface NSObject (IDroidPreferencesPrivate)
-+ (BOOL)environmentPassesPreferenceLoaderFilter:(NSDictionary *)filter;
-+ (id)groupSpecifierWithName:(NSString *)name;
+@protocol IDroidPSSpecifier <NSObject>
+- (void)setProperty:(id)value forKey:(NSString *)key;
+- (NSString *)name;
+@end
+
+@protocol IDroidPSSpecifierClass <NSObject>
+- (BOOL)environmentPassesPreferenceLoaderFilter:(NSDictionary *)filter;
+- (id<IDroidPSSpecifier>)groupSpecifierWithName:(NSString *)name;
+@end
+
+@protocol IDroidPSRootController <NSObject>
+- (instancetype)initWithTitle:(NSString *)title identifier:(NSString *)identifier;
+@end
+
+@protocol IDroidPSListController <NSObject>
 - (NSArray *)specifiers;
 - (NSArray *)specifiersFromEntry:(NSDictionary *)entry
     sourcePreferenceLoaderBundlePath:(NSString *)bundlePath
                                title:(NSString *)title;
-- (void)setProperty:(id)value forKey:(NSString *)key;
-- (NSString *)name;
-- (instancetype)initWithTitle:(NSString *)title identifier:(NSString *)identifier;
 - (void)setRootController:(id)rootController;
 - (void)setParentController:(id)parentController;
 - (void)idroidDismiss:(id)sender;
@@ -109,6 +118,8 @@ static id idroid_tweaks_specifiers(id self, SEL _cmd) {
 
   ensurePreferencesFrameworksLoaded();
   Class psSpecCls = NSClassFromString(@"PSSpecifier");
+  id<IDroidPSSpecifierClass> specMeta = (id<IDroidPSSpecifierClass>)psSpecCls;
+  id<IDroidPSListController> listSelf = (id<IDroidPSListController>)self;
 
   NSMutableArray *loaded = [NSMutableArray array];
   NSArray<NSString *> *plistPaths = collectPreferencePlistPaths();
@@ -118,28 +129,28 @@ static id idroid_tweaks_specifiers(id self, SEL _cmd) {
     if (![pl isKindOfClass:[NSDictionary class]]) continue;
 
     id filter = pl[@"filter"];
-    if ([filter isKindOfClass:[NSDictionary class]] && psSpecCls &&
-        [psSpecCls respondsToSelector:@selector(environmentPassesPreferenceLoaderFilter:)]) {
-      if (![(id)psSpecCls environmentPassesPreferenceLoaderFilter:(NSDictionary *)filter]) continue;
+    if ([filter isKindOfClass:[NSDictionary class]] && specMeta &&
+        [specMeta respondsToSelector:@selector(environmentPassesPreferenceLoaderFilter:)]) {
+      if (![specMeta environmentPassesPreferenceLoaderFilter:(NSDictionary *)filter]) continue;
     }
 
     NSDictionary *entry = pl[@"entry"];
     if (![entry isKindOfClass:[NSDictionary class]]) continue;
     id entryFilter = entry[@"filter"];
-    if ([entryFilter isKindOfClass:[NSDictionary class]] && psSpecCls &&
-        [psSpecCls respondsToSelector:@selector(environmentPassesPreferenceLoaderFilter:)]) {
-      if (![(id)psSpecCls environmentPassesPreferenceLoaderFilter:(NSDictionary *)entryFilter]) {
+    if ([entryFilter isKindOfClass:[NSDictionary class]] && specMeta &&
+        [specMeta respondsToSelector:@selector(environmentPassesPreferenceLoaderFilter:)]) {
+      if (![specMeta environmentPassesPreferenceLoaderFilter:(NSDictionary *)entryFilter]) {
         continue;
       }
     }
 
     NSString *title = [[fullPath lastPathComponent] stringByDeletingPathExtension];
     NSString *sourceBundlePath = [fullPath stringByDeletingLastPathComponent];
-    if ([self respondsToSelector:@selector(
-                  specifiersFromEntry:sourcePreferenceLoaderBundlePath:title:)]) {
-      NSArray *specs = [self specifiersFromEntry:entry
-                sourcePreferenceLoaderBundlePath:sourceBundlePath
-                                           title:title];
+    if ([listSelf respondsToSelector:@selector(
+                      specifiersFromEntry:sourcePreferenceLoaderBundlePath:title:)]) {
+      NSArray *specs = [listSelf specifiersFromEntry:entry
+                    sourcePreferenceLoaderBundlePath:sourceBundlePath
+                                               title:title];
       if ([specs isKindOfClass:[NSArray class]]) {
         [loaded addObjectsFromArray:specs];
       }
@@ -147,16 +158,18 @@ static id idroid_tweaks_specifiers(id self, SEL _cmd) {
   }
 
   [loaded sortUsingComparator:^NSComparisonResult(id a, id b) {
-    NSString *na = [a respondsToSelector:@selector(name)] ? [a name] : @"";
-    NSString *nb = [b respondsToSelector:@selector(name)] ? [b name] : @"";
+    id<IDroidPSSpecifier> sa = (id<IDroidPSSpecifier>)a;
+    id<IDroidPSSpecifier> sb = (id<IDroidPSSpecifier>)b;
+    NSString *na = [sa respondsToSelector:@selector(name)] ? [sa name] : @"";
+    NSString *nb = [sb respondsToSelector:@selector(name)] ? [sb name] : @"";
     if (![na isKindOfClass:[NSString class]]) na = @"";
     if (![nb isKindOfClass:[NSString class]]) nb = @"";
     return [na localizedCaseInsensitiveCompare:nb];
   }];
 
-  if (psSpecCls && [psSpecCls respondsToSelector:@selector(groupSpecifierWithName:)]) {
+  if (specMeta && [specMeta respondsToSelector:@selector(groupSpecifierWithName:)]) {
     NSString *header = loaded.count > 0 ? @"Tweaks" : @"No Tweak Preferences";
-    id grp = [(id)psSpecCls groupSpecifierWithName:header];
+    id<IDroidPSSpecifier> grp = [specMeta groupSpecifierWithName:header];
     if (grp) {
       if (loaded.count == 0 && [grp respondsToSelector:@selector(setProperty:forKey:)]) {
         [grp setProperty:@"Install PreferenceLoader and tweaks with Settings bundles in Sileo to "
@@ -417,14 +430,16 @@ static CGRect clampedButtonFrame(UIWindow *win, CGRect cur, BOOL customPosition)
   Class rootCls = NSClassFromString(@"PSRootController");
   if (rootCls && [rootCls isSubclassOfClass:[UINavigationController class]] &&
       [rootCls instancesRespondToSelector:@selector(initWithTitle:identifier:)]) {
-    id rootObj = [(id)[rootCls alloc] initWithTitle:@"Tweaks" identifier:@"dev.idroid.tweaks"];
+    id<IDroidPSRootController> allocedRoot = (id<IDroidPSRootController>)[rootCls alloc];
+    id rootObj = [allocedRoot initWithTitle:@"Tweaks" identifier:@"dev.idroid.tweaks"];
     if ([rootObj isKindOfClass:[UINavigationController class]]) {
       nav = (UINavigationController *)rootObj;
-      if ([vc respondsToSelector:@selector(setRootController:)]) {
-        [(id)vc setRootController:nav];
+      id<IDroidPSListController> listVC = (id<IDroidPSListController>)vc;
+      if ([listVC respondsToSelector:@selector(setRootController:)]) {
+        [listVC setRootController:nav];
       }
-      if ([vc respondsToSelector:@selector(setParentController:)]) {
-        [(id)vc setParentController:nav];
+      if ([listVC respondsToSelector:@selector(setParentController:)]) {
+        [listVC setParentController:nav];
       }
       [nav setViewControllers:@[ vc ] animated:NO];
     }

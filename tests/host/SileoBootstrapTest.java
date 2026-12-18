@@ -339,21 +339,23 @@ public final class SileoBootstrapTest {
             SileoBootstrap.installOrRefresh(apk1, cleanRoot, true, recorder);
             check(!SileoBootstrap.hasInstalledTweaks(cleanRoot),
                     "fresh Sileo bootstrap without ElleKit/tweaks reports no installed tweaks");
-            check(!SileoBootstrap.resolveTweaksEnabled(true, false, false, false, cleanRoot),
+            check(!SileoBootstrap.resolveTweaksEnabled(true, false, false, false, false, cleanRoot),
                     "fresh Sileo bootstrap leaves tweaks off by default");
 
             Files.write(new File(jb, "usr/lib/TweakInject.dylib").toPath(), "inj".getBytes(StandardCharsets.UTF_8));
             check(SileoBootstrap.hasInstalledTweaks(root),
                     "existing ElleKit + TweakInject dylibs detected for upgrade migration");
-            check(SileoBootstrap.resolveTweaksEnabled(true, false, false, false, root),
+            check(SileoBootstrap.resolveTweaksEnabled(true, false, false, false, false, root),
                     "upgrade with installed tweaks preserves tweaks enabled when per-device key is unset");
-            check(!SileoBootstrap.resolveTweaksEnabled(true, true, false, true, root),
-                    "explicit per-device tweaks_enabled_<model>=false disables tweaks");
+            check(!SileoBootstrap.resolveTweaksEnabled(true, true, false, true, true, root),
+                    "explicit per-device tweaks_enabled_<model>=false overrides legacy");
+            check(SileoBootstrap.resolveTweaksEnabled(true, false, false, true, true, cleanRoot),
+                    "legacy tweaks_enabled=true migrates tweaks on");
 
             File legacyMarker = new File(cleanRoot, SileoBootstrap.LEGACY_GUEST_TWEAKS_MARKER);
             check(legacyMarker.getParentFile().mkdirs(), "create legacy private/var/idroid");
             Files.write(legacyMarker.toPath(), "1\n".getBytes(StandardCharsets.UTF_8));
-            check(SileoBootstrap.resolveTweaksEnabled(true, false, false, false, cleanRoot),
+            check(SileoBootstrap.resolveTweaksEnabled(true, false, false, false, false, cleanRoot),
                     "legacy guest tweaks-enabled marker migrates tweaks on");
             SileoBootstrap.syncRuntimeMarkers(cleanRoot, true, true);
             File cleanHome = cleanRoot.getParentFile();
