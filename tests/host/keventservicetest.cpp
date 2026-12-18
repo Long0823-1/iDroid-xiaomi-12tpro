@@ -235,6 +235,77 @@ void rearmed() {
   close(g_sv[0]);
   close(g_sv[1]);
 }
+
+// KN_DEFERDELETE regression (Sileo APTWrapper pipe source cancel while event is in-flight):
+// EV_DELETE on a disabled EV_DISPATCH2 knote returns EINPROGRESS (36); when the workloop
+// servicer returns with EV_ENABLE (without EV_DELETE), the kernel must emit EV_DELETE|EV_ONESHOT
+// and drop the knote instead of re-enabling it. Also test synchronous kevent_id drain.
+void defer_delete_workloop() {
+  int pfd[2] = {-1, -1};
+  check(pipe(pfd) == 0, "defer_delete pipe");
+  check(write(pfd[1], "z", 1) == 1, "defer_delete seed");
+
+  // 1. Workloop servicer path (workloop_collect).
+  constexpr uint64_t kWl = 0x7701;
+  constexpr uint16_t kDisp2 = 0x80 | 0x100;  // EV_DISPATCH | EV_UDATA_SPECIFIC
+  Event add{static_cast<uint64_t>(pfd[0]), -1 /*EVFILT_READ*/, static_cast<uint16_t>(0x1 | 0x4 | kDisp2),
+            0x400, 0xdeadbeefULL, 0, 0, 0, {}};
+  Batch b{};
+  // Register and wait briefly for epoll to activate the readable pipe, then collect (disables knote).
+  check(serve(kWl, kSelf, &add, 1, b) == 0 || b.events[0].id == static_cast<uint64_t>(pfd[0]),
+        "defer_delete register");
+  if (b.events[0].id != static_cast<uint64_t>(pfd[0])) {
+    for (int tries = 0; tries < 200; ++tries) {
+      if (serve(kWl, kSelf, nullptr, 0, b) == 1) break;
+      usleep(1000);
+    }
+  }
+  check(b.events[0].id == static_cast<uint64_t>(pfd[0]) && b.events[0].udata == 0xdeadbeefULL,
+        "defer_delete delivered read event and disabled EV_DISPATCH2 knote");
+
+  // Concurrent cancel from another thread: EV_DELETE | EV_DISPATCH | EV_UDATA_SPECIFIC (no EV_ENABLE).
+  Event del{static_cast<uint64_t>(pfd[0]), -1, static_cast<uint16_t>(0x2 | kDisp2),
+            0x400, 0xdeadbeefULL, 0, 0, 0, {}};
+  Event err_out{};
+  uint64_t id_args[8] = {kWl, reinterpret_cast<uint64_t>(&del), 1,
+                         reinterpret_cast<uint64_t>(&err_out), 1, 0, 0, 0x1 | 0x2 /*IMMEDIATE|ERROR_EVENTS*/};
+  trap::Ctx ctx{};
+  auto r = kevent::kevent(ctx, 375 /*kevent_id*/, id_args);
+  check(!r.err && r.v0 == 1 && (err_out.flags & 0x4000 /*EV_ERROR*/) && err_out.data == 36 /*EINPROGRESS*/,
+        "defer_delete returns EINPROGRESS while disabled");
+
+  // Servicer finishes and returns with EV_ENABLE | EV_DISPATCH2 (no EV_DELETE).
+  Event reenable{static_cast<uint64_t>(pfd[0]), -1, static_cast<uint16_t>(0x4 | kDisp2),
+                 0x400, 0xdeadbeefULL, 0, 0, 0, {}};
+  Batch ack{};
+  int n = serve(kWl, kSelf, &reenable, 1, ack, true);
+  check(n == 1 && ack.events[0].id == static_cast<uint64_t>(pfd[0]) &&
+            ack.events[0].udata == 0xdeadbeefULL &&
+            (ack.events[0].flags & (0x2 | 0x10)) == (0x2 | 0x10) /*EV_DELETE|EV_ONESHOT*/ &&
+            !(ack.events[0].flags & 0x4000 /*EV_ERROR*/),
+        "defer_delete emits EV_DELETE|EV_ONESHOT acknowledgement on EV_ENABLE");
+
+  // Release workloop servicer and verify knote was dropped (second EV_DELETE gets ENOENT = 2).
+  check(serve(kWl, kSelf, nullptr, 0, ack, true) == 0, "defer_delete release servicer");
+  err_out = {};
+  r = kevent::kevent(ctx, 375, id_args);
+  check(!r.err && r.v0 == 1 && (err_out.flags & 0x4000) && err_out.data == 2 /*ENOENT*/,
+        "defer_delete dropped knote after acknowledgement");
+
+  // 2. Owned workloop synchronous drain via kevent_id(..., KEVENT_FLAG_IMMEDIATE) without ERROR_EVENTS.
+  constexpr uint64_t kOwnedWl = 0x7702;
+  Event user_ev{888, -10 /*EVFILT_USER*/, static_cast<uint16_t>(0x1 | 0x4 | kDisp2),
+                0x400, 0xcafebabeULL, 0x01000000 /*NOTE_TRIGGER*/, 0, 0, {}};
+  Event sync_out{};
+  uint64_t poll_args[8] = {kOwnedWl, reinterpret_cast<uint64_t>(&user_ev), 1,
+                           reinterpret_cast<uint64_t>(&sync_out), 1, 0, 0, 0x1 /*KEVENT_FLAG_IMMEDIATE*/};
+  r = kevent::kevent(ctx, 375, poll_args);
+  check(!r.err && r.v0 == 1 && sync_out.id == 888 && sync_out.udata == 0xcafebabeULL,
+        "kevent_id KEVENT_FLAG_IMMEDIATE synchronously collects ready source event");
+
+  close(pfd[0]);
+  close(pfd[1]);
+}
 }  // namespace
 
 namespace idroid {
@@ -306,6 +377,7 @@ int main() {
   workq();
   batch();
   rearmed();
+  defer_delete_workloop();
   if (failures) return 1;
   puts("kevent: workloop ownership, workqueue rescan, batches and rearmed descriptors passed");
 }

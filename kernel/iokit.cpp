@@ -895,6 +895,8 @@ void add_virtual_services() {
       publish(std::move(h));
     };
     if (identity::duo()) {
+      constexpr const char* kDuoCoverUUID = "1C896A2B-F0D7-405C-8D0F-66E4B80AD044";
+      constexpr const char* kDuoInnerUUID = "BF0DC480-5EE2-4EC1-B02B-C75E94759832";
       auto has_hid_uuid = [&](uint64_t page, uint64_t usage, const char* uuid) {
         for (const auto& nd : g_nodes) {
           const Value* p = nd.props.get("PrimaryUsagePage");
@@ -906,15 +908,26 @@ void add_virtual_services() {
         }
         return false;
       };
-      // Upgrade any legacy single-display touchscreen/stylus without displayUUID to "primary".
+      // Upgrade legacy single-display or "primary"/"primary-1" touchscreen/stylus displayUUIDs
+      // to match disp0/dispsec IOMFBUUID (CADisplay.uniqueId).
       for (auto& nd : g_nodes) {
-        if (!conforms(nd, "IOHIDEventService") || nd.props.get("displayUUID")) continue;
+        if (!conforms(nd, "IOHIDEventService")) continue;
         const Value* p = nd.props.get("PrimaryUsagePage");
         const Value* u = nd.props.get("PrimaryUsage");
-        if (p && u && p->t == Value::kNumber && u->t == Value::kNumber &&
-            p->num == 0x0D && (u->num == 0x04 || u->num == 0x20)) {
-          nd.props.dict.emplace_back("displayUUID", str("primary"));
+        if (!p || !u || p->t != Value::kNumber || u->t != Value::kNumber ||
+            p->num != 0x0D || (u->num != 0x04 && u->num != 0x20)) {
+          continue;
         }
+        bool updated = false;
+        for (auto& kv : nd.props.dict) {
+          if (kv.first == "displayUUID" && kv.second.t == Value::kString) {
+            if (kv.second.s == "primary") kv.second.s = kDuoCoverUUID;
+            else if (kv.second.s == "primary-1") kv.second.s = kDuoInnerUUID;
+            updated = true;
+            break;
+          }
+        }
+        if (!updated) nd.props.dict.emplace_back("displayUUID", str(kDuoCoverUUID));
       }
       auto publish_duo_hid = [&](const char* name, const char* product, uint64_t page, uint64_t usage,
                                  std::initializer_list<std::pair<uint64_t, uint64_t>> pairs,
@@ -946,10 +959,10 @@ void add_virtual_services() {
         };
         publish(std::move(h));
       };
-      publish_duo_hid("touchscreen", "Touchscreen", 0x0D, 0x04, {{0x0D, 0x04}}, "primary", 0);
-      publish_duo_hid("touchscreen-secondary", "Touchscreen", 0x0D, 0x04, {{0x0D, 0x04}}, "primary-1", 0);
-      publish_duo_hid("stylus", "Apple Pencil", 0x0D, 0x20, {{0x0D, 0x20}, {0x0D, 0x02}}, "primary", 0x0265);
-      publish_duo_hid("stylus-secondary", "Apple Pencil", 0x0D, 0x20, {{0x0D, 0x20}, {0x0D, 0x02}}, "primary-1", 0x0265);
+      publish_duo_hid("touchscreen", "Touchscreen", 0x0D, 0x04, {{0x0D, 0x04}}, kDuoCoverUUID, 0);
+      publish_duo_hid("touchscreen-secondary", "Touchscreen", 0x0D, 0x04, {{0x0D, 0x04}}, kDuoInnerUUID, 0);
+      publish_duo_hid("stylus", "Apple Pencil", 0x0D, 0x20, {{0x0D, 0x20}, {0x0D, 0x02}}, kDuoCoverUUID, 0x0265);
+      publish_duo_hid("stylus-secondary", "Apple Pencil", 0x0D, 0x20, {{0x0D, 0x20}, {0x0D, 0x02}}, kDuoInnerUUID, 0x0265);
       publish_hid("hinge", "Hinge Angle", "SPI", true, 0x20, 0x86, {{0x20, 0x86}}, {});
     } else {
       publish_hid("stylus", "Apple Pencil", "SPI", true, 0x0D, 0x20, {{0x0D, 0x20}, {0x0D, 0x02}},
@@ -994,7 +1007,23 @@ void add_virtual_services() {
       g_local_hw_keyboard_id.compare_exchange_strong(expected_zero, base_id, std::memory_order_acq_rel);
     }
     publish_hid("pointer", "iDroid Mouse", "USB", false, 0x01, 0x02, {{0x01, 0x02}},
-                {{"PointerResolution", make_num(400ull << 16)}});
+                {{"PointerResolution", make_num(400ull << 16)},
+                 {"HIDPointerResolution", make_num(400ull << 16)},
+                 {"HIDScrollResolution", make_num(400ull << 16)}});
+    // Backfill HIDPointerResolution & HIDScrollResolution (> 18<<16) onto any pre-existing
+    // pointer service so IOHIDPointerScrollFilter & _BKMousePointerSenderProperties enable
+    // high-resolution continuous trackpad scrolling on already-prepared registries.
+    for (auto& nd : g_nodes) {
+      if (!conforms(nd, "IOHIDEventService")) continue;
+      const Value* p = nd.props.get("PrimaryUsagePage");
+      const Value* u = nd.props.get("PrimaryUsage");
+      if (p && u && p->t == Value::kNumber && u->t == Value::kNumber &&
+          p->num == 0x01 && u->num == 0x02) {
+        set_prop(nd, "PointerResolution", make_num(400ull << 16));
+        set_prop(nd, "HIDPointerResolution", make_num(400ull << 16));
+        set_prop(nd, "HIDScrollResolution", make_num(400ull << 16));
+      }
+    }
   }
 
   // Metal looks up the guest driver bundle on an IOAcceleratorES service.
@@ -1382,6 +1411,9 @@ void normalize_duo_displays() {
       set_prop(n.props, "external", bool_val(false));
       set_prop(n.props, "IOMFBDisplayExternal", bool_val(false));
       set_prop(n.props, "primary", make_num(is_sec ? 1 : 0, 32));
+      set_prop(n.props, "IOMFBUUID",
+               str_val(is_sec ? "BF0DC480-5EE2-4EC1-B02B-C75E94759832"
+                              : "1C896A2B-F0D7-405C-8D0F-66E4B80AD044"));
       if (is_sec) has_dispsec_fb = true;
       else has_disp0_fb = true;
     }
@@ -1404,6 +1436,8 @@ void normalize_duo_displays() {
         {"IOMFBDisplayExternal", bool_val(false)},
         {"external", bool_val(false)},
         {"primary", make_num(primary_idx, 32)},
+        {"IOMFBUUID", str_val(primary_idx == 1 ? "BF0DC480-5EE2-4EC1-B02B-C75E94759832"
+                                               : "1C896A2B-F0D7-405C-8D0F-66E4B80AD044")},
         {"IOMFBNumLayers", fb_layers()},
     };
     g_nodes[parent_idx].children.push_back(idx);
@@ -2991,9 +3025,13 @@ HidService* hid_service_for(uint32_t page, uint32_t usage) {
 
 HidService* hid_service_for_active_display(uint32_t page, uint32_t usage) {
   if (identity::duo()) {
-    const char* want_uuid = is_duo_folded() ? "primary" : "primary-1";
+    const bool folded = is_duo_folded();
+    const char* want_uuid = folded ? "1C896A2B-F0D7-405C-8D0F-66E4B80AD044"
+                                   : "BF0DC480-5EE2-4EC1-B02B-C75E94759832";
+    const char* legacy_uuid = folded ? "primary" : "primary-1";
     for (auto& h : g_hid) {
-      if (h.usage_page == page && h.usage == usage && h.display_uuid == want_uuid &&
+      if (h.usage_page == page && h.usage == usage &&
+          (h.display_uuid == want_uuid || h.display_uuid == legacy_uuid) &&
           h.queue && h.notify_port)
         return &h;
     }
@@ -3213,7 +3251,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     HidDigitizerEventData e{};
     e.size = sizeof e;
     e.type = kDigitizer;
-    e.options = kHidOptAbsolute | (g.down ? kOptRange | kOptTouch : 0);
+    e.options = kHidOptAbsolute | kOptDisplayIntegrated | (g.down ? kOptRange | kOptTouch : 0);
     e.depth = 1;
     e.x = g.x;
     e.y = g.y;
@@ -3233,13 +3271,14 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   const bool now_active = active > 0;
   uint32_t hand_mask = 0;
   if (was_active != now_active) hand_mask |= kRange | kTouch;
+  else if (phase != 1) hand_mask |= kTouch;  // secondary finger down/up must assert hand kTouch so UIKit walks child contacts
   if (now_active && (phase == 1 || was_active)) hand_mask |= kPosition;
   // BackBoardHIDTouchEventProcessor cancels every live contact when bit 7 (kCancel) is set
   // on the parent hand event_mask; only set it on the hand when no contacts remain active.
   if (phase == 3 && !now_active) hand_mask |= kCancel;
   hand.event_mask = hand_mask;
-  head.options = kHidOptAbsolute | (now_active ? kOptRange | kOptTouch : 0);
-  hand.options = head.options | kOptDisplayIntegrated | (mac ? kOptCollection : 0);
+  head.options = kHidOptAbsolute | kOptDisplayIntegrated | (now_active ? kOptRange | kOptTouch : 0);
+  hand.options = head.options | (mac ? kOptCollection : 0);
   hand.x = now_active ? sum_x / active : f.x;
   hand.y = now_active ? sum_y / active : f.y;
   q[0].h = head;
@@ -3300,7 +3339,7 @@ void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, fl
   HidEventHeader head{};
   head.timestamp = mach_time_of(d.input_time, time_ns);
   head.sender = g_nodes[d.node].id;
-  head.options = kHidOptAbsolute | (in_range ? kOptRange : 0) | (touch ? kOptTouch : 0);
+  head.options = kHidOptAbsolute | kOptDisplayIntegrated | (in_range ? kOptRange : 0) | (touch ? kOptTouch : 0);
   head.event_count = 2;
 
   // Parent is a Hand digitizer collection; match touch_from_host and native IOHIDEventCreateData
@@ -3309,7 +3348,7 @@ void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, fl
   HidDigitizerEventData parent{};
   parent.size = sizeof parent;
   parent.type = kDigitizer;
-  parent.options = head.options | kOptDisplayIntegrated | (identity::mac() ? kOptCollection : 0);
+  parent.options = head.options | (identity::mac() ? kOptCollection : 0);
   parent.x = cx;
   parent.y = cy;
   parent.transducer_type = kHand;

@@ -959,6 +959,10 @@ void apply_managed_tweaks(const char* exe_path, char*** envp_io, int* nenv_io) {
   auto is_tweak_target = [](const char* p) -> bool {
     if (strcmp(p, kSpringBoardPath) == 0) return true;
     if (!strstr(p, ".app/") || strstr(p, ".appex/") || strstr(p, ".xpc/")) return false;
+    if (strstr(p, "/Sileo.app/Sileo") || strstr(p, "/Zebra.app/Zebra") ||
+        strstr(p, "/Installer.app/Installer")) {
+      return false;
+    }
     return strncmp(p, "/Applications/", 14) == 0 ||
            strncmp(p, "/System/Applications/", 21) == 0 ||
            strncmp(p, "/var/containers/Bundle/Application/", 35) == 0 ||
@@ -1305,8 +1309,6 @@ bool is_early_shed_appex(const char* path) {
   const std::string_view bundle =
       (slash == std::string_view::npos) ? gp.substr(0, appex) : gp.substr(slash + 1, appex - slash - 1);
   return bundle.find("Widget") != std::string_view::npos ||
-         bundle.find("Poster") != std::string_view::npos ||
-         bundle.find("Wallpaper") != std::string_view::npos ||
          bundle.find("Complication") != std::string_view::npos;
 }
 
@@ -1327,10 +1329,10 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels) {
   const std::string_view gp(path);
   if (gp.find(".appex/") != std::string_view::npos) {
     if (is_webkit_helper(gp)) return pct < levels.severe_pct ? 1 : -1;
-    // iPhone Duo renders live Lock/Home wallpapers across cover and inner displays via
-    // MercuryPosterExtension / CollectionsPoster; spare Poster/Wallpaper .appex until severe pressure.
-    if (identity::duo() &&
-        (gp.find("Poster") != std::string_view::npos || gp.find("Wallpaper") != std::string_view::npos)) {
+    // PosterBoard renders live Lock/Home wallpapers via Poster/Wallpaper .appex extensions
+    // (CollectionsPoster, MercuryPosterExtension, PhotosPosterProvider); killing them above
+    // severe pressure turns the wallpaper black on iPhone, iPad, and iPhone Duo alike.
+    if (gp.find("Poster") != std::string_view::npos || gp.find("Wallpaper") != std::string_view::npos) {
       return pct < levels.severe_pct ? 1 : -1;
     }
     if (is_early_shed_appex(path)) return 0;  // on-demand: restarted when asked again

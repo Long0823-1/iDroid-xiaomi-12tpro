@@ -148,9 +148,9 @@ public final class SettingsActivity extends Activity {
                 && micEnabled != MicLink.enabled(this)) render();
         // The preference listener is unregistered on stop: a routing changed from the panel
         // while this task was away is not replayed, so re-read it here.
-        if (resumedOnce && page == Page.CONTROLS && Device.current(this) == Device.PAD
+        if (resumedOnce && page == Page.CONTROLS && Device.current(this).ipad()
                 && padZoomShown != null
-                && padZoomShown != getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PanelView.PAD_ZOOM, true))
+                && padZoomShown != PanelView.isPadZoomEnabled(this))
             render();
         if (resumedOnce && Device.current(this) == Device.MAC) {
             if (page == Page.MAIN || page == Page.CONTROLS) {
@@ -1547,10 +1547,10 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(g, getString(R.string.settings_pad_zoom),
                     getString(on ? R.string.settings_pad_zoom_on : R.string.settings_pad_zoom_off), on,
                     (button, checked) -> {
-                        prefs.edit()
-                                .putBoolean(PanelView.PAD_ZOOM_ENABLED, checked)
-                                .putBoolean(PanelView.PAD_ZOOM, checked)
-                                .apply();
+                        android.content.SharedPreferences.Editor ed = prefs.edit()
+                                .putBoolean(PanelView.PAD_ZOOM_ENABLED, checked);
+                        if (!checked) ed.putBoolean(PanelView.PAD_ZOOM, false);
+                        ed.apply();
                         button.post(this::render);  // refresh the explanation (not inside the switch's own callback)
                     });
         }

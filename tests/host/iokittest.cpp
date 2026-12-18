@@ -728,9 +728,10 @@ static void test_touch_startup() {
 
   hostlink::deliver_input({.kind = Input::kTouch, .source = 1, .a = 1, .b = 0, .x = 0.6f, .y = 0.7f});
   t_off = read_touch(t_off, &te);
-  expect("finger 1 down avoids spurious hand kRange|kTouch and computes centroid",
-         te.size() == 3 && te[0].e.event_mask == 4u && te[1].e.event_mask == 0u &&
-             te[2].e.event_mask == 3u && near(te[0].e.x, 0.4) && near(te[0].e.y, 0.5),
+  expect("finger 1 down asserts hand kTouch|kPosition (no spurious kRange), kOptDisplayIntegrated, and centroid",
+         te.size() == 3 && te[0].e.event_mask == (2u | 4u) && te[1].e.event_mask == 0u &&
+             te[2].e.event_mask == 3u && (te[0].h.options & (1u << 19)) != 0 &&
+             (te[2].h.options & (1u << 19)) != 0 && near(te[0].e.x, 0.4) && near(te[0].e.y, 0.5),
          1);
 
   // Stage finger 0 via MOVE_BATCH (phase 4), then flush both atomically on finger 1 MOVE (phase 1).

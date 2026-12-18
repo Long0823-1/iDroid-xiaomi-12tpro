@@ -493,14 +493,18 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	// with firmware and calibration that are not here; a touch screen that reports
 	// finished digitizer events is what the host's touches amount to. Buttons: the side
 	// and volume buttons, keys of the consumer page.
+	const (
+		duoCoverDisplayUUID = "1C896A2B-F0D7-405C-8D0F-66E4B80AD044"
+		duoInnerDisplayUUID = "BF0DC480-5EE2-4EC1-B02B-C75E94759832"
+	)
 	if duo {
-		// iPhone Duo binds touch and stylus digitizers to "primary" (disp0 cover, 1398x2034)
-		// and "primary-1" (dispsec inner, 1878x2670) via backboardd's "displayUUID" property.
+		// iPhone Duo binds touch and stylus digitizers to disp0 cover (1398x2034) and
+		// dispsec inner (1878x2670) via their IOMFBUUID / CADisplay.uniqueId strings.
 		services = append(services,
 			hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04,
-				vDict{{"DisplayIntegrated", vBool(true)}, {"displayUUID", vStr("primary")}}),
+				vDict{{"DisplayIntegrated", vBool(true)}, {"displayUUID", vStr(duoCoverDisplayUUID)}}),
 			hidService(id, "touchscreen-secondary", "Touchscreen", 0x0D, 0x04,
-				vDict{{"DisplayIntegrated", vBool(true)}, {"displayUUID", vStr("primary-1")}}),
+				vDict{{"DisplayIntegrated", vBool(true)}, {"displayUUID", vStr(duoInnerDisplayUUID)}}),
 		)
 	} else {
 		services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
@@ -512,8 +516,8 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	if !watch {
 		if duo {
 			services = append(services,
-				stylusServiceForDisplay(id, "stylus", "primary"),
-				stylusServiceForDisplay(id, "stylus-secondary", "primary-1"),
+				stylusServiceForDisplay(id, "stylus", duoCoverDisplayUUID),
+				stylusServiceForDisplay(id, "stylus-secondary", duoInnerDisplayUUID),
 			)
 		} else {
 			services = append(services, stylusService(id))
@@ -521,6 +525,8 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 		services = append(services, hidService(id, "pointer", "iDroid Mouse", 0x01, 0x02, vDict{
 			{"Built-In", vBool(false)}, {"Transport", vStr("USB")},
 			{"PointerResolution", vNum(400 << 16)},
+			{"HIDPointerResolution", vNum(400 << 16)},
+			{"HIDScrollResolution", vNum(400 << 16)},
 		}))
 		services = append(services, motionServices(id)...)
 		services = append(services, ringerService(id))
@@ -620,6 +626,7 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 		if duo {
 			fbProps.set("external", vBool(false))
 			fbProps.set("primary", vU32(0))
+			fbProps.set("IOMFBUUID", vStr(duoCoverDisplayUUID))
 		}
 		disp0.children = append(disp0.children, &regNode{name: "disp0", class: "IOMobileFramebufferShim",
 			chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
@@ -632,6 +639,7 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 				props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
 					{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)},
 					{"external", vBool(false)}, {"primary", vU32(1)},
+					{"IOMFBUUID", vStr(duoInnerDisplayUUID)},
 					{"IOMFBNumLayers", framebufferLayers()}}})
 		}
 	}
@@ -947,7 +955,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "10\n"
+const registryVersion = "11\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
@@ -958,10 +966,10 @@ const watchRegistryVersion = "3.2\n"
 const macRegistryVersion = "mac-5\n"
 
 // And of an iPad's tree.
-const padRegistryVersion = "4\n"
+const padRegistryVersion = "5\n"
 
 // And of an iPhone Duo's tree.
-const duoRegistryVersion = "duo-2\n"
+const duoRegistryVersion = "duo-3\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {
@@ -1018,7 +1026,7 @@ func refreshRegistry(root, tree string) (bool, error) {
 		return false, fmt.Errorf("registry.bin is missing or invalid (%w) and no device tree is available", regErr)
 	}
 	switch string(stamp) {
-	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n", "9\n":
+	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n", "9\n", "10\n":
 		return true, migrateRegistry(dir)
 	default:
 		return false, fmt.Errorf("cannot migrate registry version %q without its device tree", stamp)

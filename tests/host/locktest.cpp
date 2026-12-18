@@ -556,21 +556,21 @@ int main() {
       failures++;
     }
   }
-  // ZRAM-aware early-shed .appex eligibility (interactive extensions spared above 12%):
+  // ZRAM-aware early-shed .appex eligibility (interactive & live Poster/Wallpaper extensions spared):
   if (!proc::is_early_shed_appex("/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget") ||
-      !proc::is_early_shed_appex("/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster") ||
-      !proc::is_early_shed_appex("/System/Library/PrivateFrameworks/Wallpaper.framework/PlugIns/WallpaperExtension.appex/WallpaperExtension") ||
       !proc::is_early_shed_appex("/Applications/Clock.app/PlugIns/ClockComplication.appex/ClockComplication")) {
-    printf("is_early_shed_appex(widget/poster/wallpaper/complication): FAILED (expected true)\n");
+    printf("is_early_shed_appex(widget/complication): FAILED (expected true)\n");
     failures++;
   }
   if (proc::is_early_shed_appex(nullptr) ||
       proc::is_early_shed_appex("") ||
+      proc::is_early_shed_appex("/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster") ||
+      proc::is_early_shed_appex("/System/Library/PrivateFrameworks/Wallpaper.framework/PlugIns/WallpaperExtension.appex/WallpaperExtension") ||
       proc::is_early_shed_appex("/Applications/iDroidAssistant.app/PlugIns/Share.appex/Share") ||
       proc::is_early_shed_appex("/Applications/iDroidAssistant.app/PlugIns/Folder.appex/Folder") ||
       proc::is_early_shed_appex("/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.WebContent.appex/com.apple.WebKit.WebContent") ||
       proc::is_early_shed_appex("/Applications/MobileSafari.app/MobileSafari")) {
-    printf("is_early_shed_appex(interactive/webkit/app): FAILED (expected false)\n");
+    printf("is_early_shed_appex(poster/wallpaper/interactive/webkit/app): FAILED (expected false)\n");
     failures++;
   }
   // ZRAM-aware tier-0 .appex shedding policy:
@@ -641,9 +641,14 @@ int main() {
         failures++;
       }
     }
-    // A 16 GB host still keeps WebKit until 6%.
-    if (proc::shed_tier(webkit, 8, big) != -1 || proc::shed_tier(webkit, 5, big) != 1) {
-      printf("shed_tier(16 GB, WebKit at 8%% and 5%%): FAILED\n");
+    // A 16 GB host still keeps WebKit and live Poster/Wallpaper .appex extensions until 6%.
+    const char* poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster";
+    const char* wallpaper = "/System/Library/PrivateFrameworks/Wallpaper.framework/PlugIns/WallpaperExtension.appex/WallpaperExtension";
+    if (proc::shed_tier(webkit, 8, big) != -1 || proc::shed_tier(webkit, 5, big) != 1 ||
+        proc::shed_tier(poster, 15, big) != -1 || proc::shed_tier(poster, 8, big) != -1 ||
+        proc::shed_tier(poster, 5, big) != 1 ||
+        proc::shed_tier(wallpaper, 11, small) != -1 || proc::shed_tier(wallpaper, 8, small) != 1) {
+      printf("shed_tier(WebKit/Poster/Wallpaper severe threshold): FAILED\n");
       failures++;
     }
   }

@@ -92,6 +92,8 @@ func sileoFixture(t *testing.T) (string, []sileoInput) {
 
 	control := makeTar(t, []tarEntry{
 		{name: "./control", kind: tar.TypeReg, mode: 0644, body: "Package: org.coolstar.sileo\nVersion: 2.5.1\n"},
+		{name: "./triggers", kind: tar.TypeReg, mode: 0644, body: "interest-noawait /Library/MobileSubstrate/DynamicLibraries\ninterest-noawait /var/jb/Library/MobileSubstrate/DynamicLibraries\n"},
+		{name: "./postinst", kind: tar.TypeReg, mode: 0755, body: "#!/bin/sh\nif [ \"$1\" = \"triggered\" ]; then\n  cydia=($CYDIA)\n  echo \"finish:restart\" >&${cydia[0]}\nfi\nexit 0\n"},
 	})
 	data := makeTar(t, []tarEntry{
 		{name: "./var/jb/Applications/", kind: tar.TypeDir, mode: 0755},
@@ -155,6 +157,18 @@ func TestSileoTar(t *testing.T) {
 	}
 	if modes["usr/sbin/setuid"] != 04755 {
 		t.Errorf("setuid mode = %o", modes["usr/sbin/setuid"])
+	}
+	if modes["Library/dpkg/info/org.coolstar.sileo.postinst"] != 0755 {
+		t.Errorf("postinst mode = %o", modes["Library/dpkg/info/org.coolstar.sileo.postinst"])
+	}
+	if !strings.HasPrefix(got["Library/dpkg/info/org.coolstar.sileo.postinst"], "#!/var/jb/bin/sh\n") ||
+		strings.Contains(got["Library/dpkg/info/org.coolstar.sileo.postinst"], "cydia=($CYDIA)") {
+		t.Errorf("postinst not adapted for rootless dash: %q", got["Library/dpkg/info/org.coolstar.sileo.postinst"])
+	}
+	wantTrigFile := "/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait\n" +
+		"/var/jb/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait\n"
+	if got["Library/dpkg/triggers/File"] != wantTrigFile {
+		t.Errorf("Library/dpkg/triggers/File = %q, want %q", got["Library/dpkg/triggers/File"], wantTrigFile)
 	}
 	// The command that works here comes after the bootstrap's, so it is the one left.
 	if !strings.Contains(got["usr/bin/ldrestart"], "kill_proc SpringBoard") {

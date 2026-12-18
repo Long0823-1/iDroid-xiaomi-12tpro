@@ -91,10 +91,11 @@ func sileoTar(dir string, inputs []sileoInput, w io.Writer) error {
 	if err != nil {
 		return err
 	}
-	stanza, err := debControl(control)
+	meta, err := debControlMeta(control)
 	if err != nil {
 		return err
 	}
+	triggerFileLines := sileoTriggerFileLines("org.coolstar.sileo", meta.triggers)
 
 	tw := tar.NewWriter(w)
 	bootstrap, err := os.Open(filepath.Join(dir, inputs[0].name))
@@ -107,8 +108,13 @@ func sileoTar(dir string, inputs []sileoInput, w io.Writer) error {
 		return err
 	}
 	defer zr.Close()
+	sawTriggersFile := false
 	// The package's stanza goes into the bootstrap's status database where the archive has it.
 	if _, err := copyJB(tw, tar.NewReader(zr), func(name string, body []byte) []byte {
+		if name == "Library/dpkg/triggers/File" && len(triggerFileLines) > 0 {
+			sawTriggersFile = true
+			return mergeTriggerLines(body, triggerFileLines)
+		}
 		if name != "Library/dpkg/status" {
 			return nil
 		}
@@ -116,7 +122,7 @@ func sileoTar(dir string, inputs []sileoInput, w io.Writer) error {
 		if bytes.Contains(body, []byte("Package: org.coolstar.sileo\n")) {
 			return body
 		}
-		return appendStanza(body, stanza)
+		return appendStanza(body, meta.stanza)
 	}); err != nil {
 		return fmt.Errorf("%s: %w", inputs[0].name, err)
 	}
@@ -136,6 +142,21 @@ func sileoTar(dir string, inputs []sileoInput, w io.Writer) error {
 	}
 	if err := tarFile(tw, "Library/dpkg/info/org.coolstar.sileo.list", 0644, []byte(list)); err != nil {
 		return err
+	}
+	if len(meta.triggers) > 0 {
+		if err := tarFile(tw, "Library/dpkg/info/org.coolstar.sileo.triggers", 0644, meta.triggers); err != nil {
+			return err
+		}
+		if !sawTriggersFile && len(triggerFileLines) > 0 {
+			if err := tarFile(tw, "Library/dpkg/triggers/File", 0644, mergeTriggerLines(nil, triggerFileLines)); err != nil {
+				return err
+			}
+		}
+	}
+	if len(meta.postinst) > 0 {
+		if err := tarFile(tw, "Library/dpkg/info/org.coolstar.sileo.postinst", 0755, rewriteRootlessScript(meta.postinst)); err != nil {
+			return err
+		}
 	}
 	for _, s := range sileoShims {
 		if err := tarFile(tw, s.name, 0755, []byte(s.body)); err != nil {
@@ -326,34 +347,115 @@ func decompressed(name string, body []byte) (io.Reader, error) {
 	return nil, fmt.Errorf("%s: compression not known", name)
 }
 
-// debControl is the package's stanza for dpkg's status database: its control file, as installed.
-func debControl(control debMember) (string, error) {
+type debMeta struct {
+	stanza   string
+	triggers []byte
+	postinst []byte
+}
+
+// debControlMeta extracts the package's status stanza plus any dpkg triggers and postinst script.
+func debControlMeta(control debMember) (debMeta, error) {
+	var m debMeta
 	r, err := decompressed(control.name, control.body)
 	if err != nil {
-		return "", err
+		return m, err
 	}
 	tr := tar.NewReader(r)
 	for {
 		h, err := tr.Next()
-		if err != nil {
-			return "", errors.New("Debian package without a control file")
+		if err == io.EOF {
+			break
 		}
-		if filepath.Clean(h.Name) != "control" {
+		if err != nil {
+			return m, err
+		}
+		switch filepath.Clean(h.Name) {
+		case "control":
+			raw, err := io.ReadAll(tr)
+			if err != nil {
+				return m, err
+			}
+			var b strings.Builder
+			for _, line := range strings.Split(strings.TrimRight(string(raw), "\n"), "\n") {
+				b.WriteString(line + "\n")
+				if strings.HasPrefix(line, "Package:") {
+					b.WriteString("Status: install ok installed\n")
+				}
+			}
+			m.stanza = strings.TrimRight(b.String(), "\n")
+		case "triggers":
+			raw, err := io.ReadAll(tr)
+			if err != nil {
+				return m, err
+			}
+			m.triggers = raw
+		case "postinst":
+			raw, err := io.ReadAll(tr)
+			if err != nil {
+				return m, err
+			}
+			m.postinst = raw
+		}
+	}
+	if m.stanza == "" {
+		return m, errors.New("Debian package without a control file")
+	}
+	return m, nil
+}
+
+func sileoTriggerFileLines(pkg string, triggers []byte) []string {
+	var out []string
+	for _, rawLine := range strings.Split(string(triggers), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		raw, err := io.ReadAll(tr)
-		if err != nil {
-			return "", err
+		fields := strings.Fields(line)
+		if len(fields) != 2 || !strings.HasPrefix(fields[1], "/") {
+			continue
 		}
-		var b strings.Builder
-		for _, line := range strings.Split(strings.TrimRight(string(raw), "\n"), "\n") {
-			b.WriteString(line + "\n")
-			if strings.HasPrefix(line, "Package:") {
-				b.WriteString("Status: install ok installed\n")
-			}
+		switch fields[0] {
+		case "interest-noawait":
+			out = append(out, fields[1]+" "+pkg+"/noawait")
+		case "interest", "interest-await":
+			out = append(out, fields[1]+" "+pkg)
 		}
-		return strings.TrimRight(b.String(), "\n"), nil
 	}
+	return out
+}
+
+func mergeTriggerLines(existing []byte, lines []string) []byte {
+	s := string(existing)
+	for _, entry := range lines {
+		needle := entry + "\n"
+		if strings.HasPrefix(s, needle) || strings.Contains(s, "\n"+needle) {
+			continue
+		}
+		if len(s) > 0 && !strings.HasSuffix(s, "\n") {
+			s += "\n"
+		}
+		s += needle
+	}
+	return []byte(s)
+}
+
+// rewriteRootlessScript adapts maintainer scripts to Procursus rootless (/var/jb/bin/sh = dash).
+func rewriteRootlessScript(raw []byte) []byte {
+	s := string(raw)
+	if strings.Contains(s, "cydia=($CYDIA)") && strings.Contains(s, "finish:restart") {
+		return []byte("#!/var/jb/bin/sh\n" +
+			"if [ \"${1:-}\" = \"triggered\" ] && [ -n \"${CYDIA:-}\" ]; then\n" +
+			"  set -- $CYDIA\n" +
+			"  echo \"finish:restart\" >&\"$1\"\n" +
+			"fi\n" +
+			"exit 0\n")
+	}
+	if strings.HasPrefix(s, "#!/bin/sh") {
+		s = "#!/var/jb/bin/sh" + strings.TrimPrefix(s, "#!/bin/sh")
+	} else if strings.HasPrefix(s, "#!/bin/bash") {
+		s = "#!/var/jb/bin/bash" + strings.TrimPrefix(s, "#!/bin/bash")
+	}
+	return []byte(s)
 }
 
 const sileoKillProc = `#!/var/jb/bin/sh
