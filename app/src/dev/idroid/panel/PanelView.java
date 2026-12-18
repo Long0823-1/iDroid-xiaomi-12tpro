@@ -395,6 +395,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             draw();
         }
     };
+    private final Runnable duoUnfoldResyncFast = this::resyncOrientation;
+    private final Runnable duoUnfoldResyncSlow = this::resyncOrientation;
     private boolean ticking;           // main thread: a frame callback is pending
     private final Choreographer.FrameCallback tick = nanos -> {
         ticking = false;
@@ -480,6 +482,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             islandPrefs.unregisterOnSharedPreferenceChangeListener(islandChanged);
             post(detachCutout);
         }
+        removeCallbacks(duoUnfoldResyncFast);
+        removeCallbacks(duoUnfoldResyncSlow);
         getContext().getContentResolver().unregisterContentObserver(saverObserver);
         if (activeInstance == this) activeInstance = null;
         super.onDetachedFromWindow();
@@ -599,10 +603,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     void onDuoFoldChanged(boolean folded) {
         if (watch || mac) return;
         cancelTouches();
+        removeCallbacks(duoUnfoldResyncFast);
+        removeCallbacks(duoUnfoldResyncSlow);
         defaultAspect = Device.duoAspect(getContext());
         laidOutSize = 0;
         syncRotation();
-        if (!folded) resyncOrientation();
+        if (!folded) {
+            resyncOrientation();
+            // SpringBoard defers device orientation updates during DisplayModeChange while waking
+            // dispsec; follow-up resync passes rotate the Inner scene as soon as deferral ends.
+            postDelayed(duoUnfoldResyncFast, 400);
+            postDelayed(duoUnfoldResyncSlow, 1000);
+        }
     }
 
     private int updateQuarterTurns(int width, int height) {

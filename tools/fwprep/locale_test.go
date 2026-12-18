@@ -36,7 +36,7 @@ func TestApplyLocale(t *testing.T) {
 	want := localeSettings{Locale: "en_US", Languages: []string{"en-US", "de-DE"}, Hour24: "yes", Dark: "yes",
 		TextSize: "UICTContentSizeCategoryXL", ReduceMotion: "yes", BoldText: "no",
 		// Distinct Android locales (e.g. de-DE and de-DE-u-nu-latn) can request the same keyboard.
-		Keyboards: []string{"en_US", "de_DE", "de_DE"}}
+		Keyboards: []string{"en_US", "de_DE", "de_DE", "ja_JP-Romaji@sw=QWERTY-Japanese;hw=Automatic"}}
 	if err := applyLocale(root, want); err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestApplyLocale(t *testing.T) {
 	if v, ok := style["UserInterfaceStyleMode"].(uint64); !ok || v != 2 {
 		t.Fatalf("style %#v", style)
 	}
-	if kbs, _ := readDict(t, global)["AppleKeyboards"].([]any); len(kbs) != 3 || kbs[0] != "en_US" || kbs[1] != "emoji@sw=Emoji" || kbs[2] != "de_DE" {
+	if kbs, _ := readDict(t, global)["AppleKeyboards"].([]any); len(kbs) != 4 || kbs[0] != "en_US" || kbs[1] != "emoji@sw=Emoji" || kbs[2] != "de_DE" || kbs[3] != "ja_JP-Romaji@sw=QWERTY-Japanese;hw=Automatic" {
 		t.Fatalf("keyboards %#v", kbs)
 	}
 	if ui := readDict(t, filepath.Join(prefs, "com.apple.UIKit.plist")); ui["UIPreferredContentSizeCategoryName"] != "UICTContentSizeCategoryXL" {

@@ -502,9 +502,9 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 		// dispsec inner (1878x2670) via their IOMFBUUID / CADisplay.uniqueId strings.
 		services = append(services,
 			hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04,
-				vDict{{"DisplayIntegrated", vBool(true)}, {"displayUUID", vStr(duoCoverDisplayUUID)}}),
+				vDict{{"DisplayIntegrated", vBool(true)}, {"displayUUID", vStr(duoCoverDisplayUUID)}, {"DisplayUUID", vStr(duoCoverDisplayUUID)}}),
 			hidService(id, "touchscreen-secondary", "Touchscreen", 0x0D, 0x04,
-				vDict{{"DisplayIntegrated", vBool(true)}, {"displayUUID", vStr(duoInnerDisplayUUID)}}),
+				vDict{{"DisplayIntegrated", vBool(true)}, {"displayUUID", vStr(duoInnerDisplayUUID)}, {"DisplayUUID", vStr(duoInnerDisplayUUID)}}),
 		)
 	} else {
 		services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
@@ -531,8 +531,13 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 		services = append(services, motionServices(id)...)
 		services = append(services, ringerService(id))
 		if duo {
-			// Hinge angle sensor service for foldable posture updates (kIOHIDEventTypeHingeAngle).
-			services = append(services, hidService(id, "hinge", "Hinge Angle", 0x20, 0x86, nil))
+			// Hinge angle sensor service matched by CLAngleNotifier ({0x20, 0xE4} / {0xFF0C, 0x21}).
+			services = append(services, hidService(id, "hinge", "Hinge Angle", 0x20, 0xE4, vDict{
+				{"DeviceUsagePairs", vArray{
+					vDict{{"DeviceUsagePage", vNum(0x20)}, {"DeviceUsage", vNum(0xE4)}},
+					vDict{{"DeviceUsagePage", vNum(0xFF0C)}, {"DeviceUsage", vNum(0x21)}},
+				}},
+			}))
 		}
 	}
 
@@ -835,6 +840,7 @@ func stylusServiceForDisplay(id *ids, name, displayUUID string) *regNode {
 	}
 	if displayUUID != "" {
 		extra.set("displayUUID", vStr(displayUUID))
+		extra.set("DisplayUUID", vStr(displayUUID))
 	}
 	return hidService(id, name, "Apple Pencil", 0x0D, 0x20, extra)
 }
@@ -969,7 +975,7 @@ const macRegistryVersion = "mac-5\n"
 const padRegistryVersion = "5\n"
 
 // And of an iPhone Duo's tree.
-const duoRegistryVersion = "duo-3\n"
+const duoRegistryVersion = "duo-4\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {

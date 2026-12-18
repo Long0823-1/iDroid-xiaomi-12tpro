@@ -934,3 +934,57 @@ func TestRefreshSoftPacga(t *testing.T) {
 		t.Errorf("done again though stamped: %#08x", got)
 	}
 }
+
+func TestSelectCodePatchesPadIsolation(t *testing.T) {
+	dir := t.TempDir()
+	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	writeUUID := func(hexUUID string) {
+		hdr := make([]byte, 0x200)
+		copy(hdr, "dyld_v1  arm64e")
+		id, err := hex.DecodeString(hexUUID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(hdr[0x58:], id)
+		if err := os.WriteFile(main, hdr, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeUUID(phoneCacheUUID)
+	selectCodePatches(dir)
+	seenPhone := map[uint64]bool{}
+	for _, p := range activePatches {
+		if p.pad {
+			t.Fatalf("pad-only patch %#x selected for phoneCacheUUID", p.addr)
+		}
+		if p.cpuSubcache == "" && seenPhone[p.addr] {
+			t.Fatalf("duplicate patch %#x on phoneCacheUUID", p.addr)
+		}
+		seenPhone[p.addr] = true
+	}
+
+	writeUUID(padCacheUUID)
+	selectCodePatches(dir)
+	seenPad := map[uint64]bool{}
+	hasWinSW := false
+	hasVisWin := false
+	for _, p := range activePatches {
+		if p.phone && !p.alsoPad {
+			t.Fatalf("phone-only patch %#x selected for padCacheUUID", p.addr)
+		}
+		if p.cpuSubcache == "" && seenPad[p.addr] {
+			t.Fatalf("duplicate patch %#x on padCacheUUID", p.addr)
+		}
+		seenPad[p.addr] = true
+		if p.addr == 0x1854E84B8 {
+			hasWinSW = true
+		}
+		if p.addr == 0x184B1AC88 {
+			hasVisWin = true
+		}
+	}
+	if !hasWinSW || !hasVisWin {
+		t.Fatalf("missing iPad UIKeyboardVisualModeManager patches (winSW=%v visWin=%v)", hasWinSW, hasVisWin)
+	}
+}

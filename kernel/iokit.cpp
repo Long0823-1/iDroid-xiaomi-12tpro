@@ -69,10 +69,16 @@ constexpr uint32_t kDuoUnfoldedW = 1878, kDuoUnfoldedH = 2670, kDuoUnfoldedPpi =
 
 struct PanelState {
   std::atomic<bool> pipe_on[2];
+  std::atomic<bool> has_swapped[2];
   std::atomic<bool> duo_folded;
-  PanelState(bool initial_folded) : duo_folded(initial_folded) {
+  std::atomic<float> duo_angle;
+  std::atomic<uint32_t> fold_seq{0};
+  PanelState(bool initial_folded)
+      : duo_folded(initial_folded), duo_angle(initial_folded ? 0.0f : 180.0f) {
     pipe_on[0].store(true, std::memory_order_relaxed);
     pipe_on[1].store(true, std::memory_order_relaxed);
+    has_swapped[0].store(false, std::memory_order_relaxed);
+    has_swapped[1].store(false, std::memory_order_relaxed);
   }
 };
 PanelState* g_panel_state = nullptr;
@@ -82,12 +88,24 @@ bool is_duo_folded() {
 }
 
 uint32_t active_duo_pipe() {
-  return is_duo_folded() ? 0u : 1u;
+  const uint32_t want = is_duo_folded() ? 0u : 1u;
+  if (g_panel_state) {
+    const uint32_t other = want ^ 1u;
+    if (!g_panel_state->pipe_on[want].load(std::memory_order_acquire) &&
+        g_panel_state->pipe_on[other].load(std::memory_order_acquire)) {
+      return other;
+    }
+    if (!g_panel_state->has_swapped[want].load(std::memory_order_acquire) &&
+        g_panel_state->has_swapped[other].load(std::memory_order_acquire)) {
+      return other;
+    }
+  }
+  return want;
 }
 
 void active_panel_geometry(uint32_t* w, uint32_t* h, uint32_t* ppi) {
   if (identity::duo()) {
-    if (is_duo_folded()) {
+    if (active_duo_pipe() == 0u) {
       *w = kDuoFoldedW;
       *h = kDuoFoldedH;
       *ppi = kDuoFoldedPpi;
@@ -918,16 +936,28 @@ void add_virtual_services() {
             p->num != 0x0D || (u->num != 0x04 && u->num != 0x20)) {
           continue;
         }
-        bool updated = false;
+        std::string resolved_uuid = kDuoCoverUUID;
         for (auto& kv : nd.props.dict) {
-          if (kv.first == "displayUUID" && kv.second.t == Value::kString) {
-            if (kv.second.s == "primary") kv.second.s = kDuoCoverUUID;
-            else if (kv.second.s == "primary-1") kv.second.s = kDuoInnerUUID;
-            updated = true;
+          if ((kv.first == "displayUUID" || kv.first == "DisplayUUID") && kv.second.t == Value::kString) {
+            if (kv.second.s == "primary") resolved_uuid = kDuoCoverUUID;
+            else if (kv.second.s == "primary-1") resolved_uuid = kDuoInnerUUID;
+            else if (!kv.second.s.empty()) resolved_uuid = kv.second.s;
             break;
           }
         }
-        if (!updated) nd.props.dict.emplace_back("displayUUID", str(kDuoCoverUUID));
+        set_prop(nd, "displayUUID", str(resolved_uuid.c_str()));
+        set_prop(nd, "DisplayUUID", str(resolved_uuid.c_str()));
+      }
+      // Upgrade legacy (0x20, 0x86) hinge service nodes to CLAngleNotifier's {0x20, 0xE4} / {0xFF0C, 0x21}.
+      for (auto& nd : g_nodes) {
+        if (!conforms(nd, "IOHIDEventService")) continue;
+        const Value* p = nd.props.get("PrimaryUsagePage");
+        const Value* u = nd.props.get("PrimaryUsage");
+        if (p && u && p->t == Value::kNumber && u->t == Value::kNumber &&
+            p->num == 0x20 && (u->num == 0x86 || u->num == 0xE4)) {
+          set_prop(nd, "PrimaryUsage", make_num(0xE4));
+          set_prop(nd, "DeviceUsagePairs", make_usage_pairs({{0x20, 0xE4}, {0xFF0C, 0x21}}));
+        }
       }
       auto publish_duo_hid = [&](const char* name, const char* product, uint64_t page, uint64_t usage,
                                  std::initializer_list<std::pair<uint64_t, uint64_t>> pairs,
@@ -956,6 +986,7 @@ void add_virtual_services() {
             {"ReportInterval", make_num(8333)},
             {"DisplayIntegrated", make_bool(true)},
             {"displayUUID", str(uuid)},
+            {"DisplayUUID", str(uuid)},
         };
         publish(std::move(h));
       };
@@ -963,7 +994,7 @@ void add_virtual_services() {
       publish_duo_hid("touchscreen-secondary", "Touchscreen", 0x0D, 0x04, {{0x0D, 0x04}}, kDuoInnerUUID, 0);
       publish_duo_hid("stylus", "Apple Pencil", 0x0D, 0x20, {{0x0D, 0x20}, {0x0D, 0x02}}, kDuoCoverUUID, 0x0265);
       publish_duo_hid("stylus-secondary", "Apple Pencil", 0x0D, 0x20, {{0x0D, 0x20}, {0x0D, 0x02}}, kDuoInnerUUID, 0x0265);
-      publish_hid("hinge", "Hinge Angle", "SPI", true, 0x20, 0x86, {{0x20, 0x86}}, {});
+      publish_hid("hinge", "Hinge Angle", "SPI", true, 0x20, 0xE4, {{0x20, 0xE4}, {0xFF0C, 0x21}}, {});
     } else {
       publish_hid("stylus", "Apple Pencil", "SPI", true, 0x0D, 0x20, {{0x0D, 0x20}, {0x0D, 0x02}},
                   {{"DisplayIntegrated", make_bool(true)}, {"ProductID", make_num(0x0265)}});
@@ -995,8 +1026,9 @@ void add_virtual_services() {
       }
     }
     const int kb_idx = static_cast<int>(g_nodes.size());
-    publish_hid("keyboard", "iDroid Keyboard", "USB", false, 0x01, 0x06, {{0x01, 0x06}},
-                {{"CountryCode", make_num(0)}, {"StandardType", make_num(0)}});
+    publish_hid("keyboard", "iDroid Keyboard", "USB", false, 0x01, 0x06,
+                {{0x01, 0x06}, {0x0C, 0x01}, {0xFF01, 0x03}},
+                {{"ProductID", make_num(0x0265)}, {"CountryCode", make_num(0)}, {"StandardType", make_num(0)}});
     if (static_cast<size_t>(kb_idx) < g_nodes.size()) {
       g_keyboard_node = kb_idx;
       uint64_t base_id = g_nodes[kb_idx].id;
@@ -1394,6 +1426,19 @@ void normalize_duo_displays() {
   for (size_t i = 0; i < g_nodes.size(); ++i) {
     Node& n = g_nodes[i];
     if (n.id > top) top = n.id;
+    if (n.name == "dispext0" || n.name == "dcpext0" || n.name == "dcpext0-expert" ||
+        n.name == "dart-dcpext0" || n.name == "dart-dispext0" || n.name == "dart-dispext0-isoc" ||
+        n.name == "admac-dispext0" || n.name == "admac-dispext0-ced-ssw") {
+      if (n.parent >= 0 && static_cast<size_t>(n.parent) < g_nodes.size()) {
+        auto& sibs = g_nodes[n.parent].children;
+        sibs.erase(std::remove(sibs.begin(), sibs.end(), static_cast<int>(i)), sibs.end());
+      }
+      n.parent = -1;
+      n.planes = 0;
+      n.chain.clear();
+      n.props.dict.clear();
+      continue;
+    }
     if ((n.planes & 2) && n.name == "disp0") {
       disp0_dt = static_cast<int>(i);
       set_prop(n.props, "canvas-width", u32_data(kDuoFoldedW));
@@ -2971,7 +3016,7 @@ constexpr uint32_t kUsagePointer = 0x02, kUsageKeyboard = 0x06, kUsageConsumerCo
 // Apple's motion page, and the sensor page's device orientation.
 constexpr uint32_t kUsagePageAppleVendor = 0xFF00, kUsagePageAppleVendorMotion = 0xFF0C, kUsagePageSensor = 0x20;
 constexpr uint32_t kUsageAccel = 0x03, kUsageGyro = 0x09, kUsageCompass = 0x0A;
-constexpr uint32_t kUsageDeviceMotion = 0x05, kUsageDeviceOrientation = 0x8A, kUsageHinge = 0x86;
+constexpr uint32_t kUsageDeviceMotion = 0x05, kUsageDeviceOrientation = 0x8A, kUsageHinge = 0xE4;
 // The ring/silent switch: a key of the telephony page (Ringer) on a telephony device, down
 // when the switch is at ring. backboardd reads its position at start with copyEvent and
 // takes a phone that gives none for one at silent.
@@ -3013,6 +3058,7 @@ HidService* hid_service(int node) {
   if (const Value* v = g_nodes[node].props.get("PrimaryUsagePage")) h.usage_page = static_cast<uint32_t>(v->num);
   if (const Value* v = g_nodes[node].props.get("PrimaryUsage")) h.usage = static_cast<uint32_t>(v->num);
   if (const Value* v = g_nodes[node].props.get("displayUUID"); v && v->t == Value::kString) h.display_uuid = v->s;
+  else if (const Value* v2 = g_nodes[node].props.get("DisplayUUID"); v2 && v2->t == Value::kString) h.display_uuid = v2->s;
   g_hid.push_back(h);
   return &g_hid.back();
 }
@@ -3025,10 +3071,10 @@ HidService* hid_service_for(uint32_t page, uint32_t usage) {
 
 HidService* hid_service_for_active_display(uint32_t page, uint32_t usage) {
   if (identity::duo()) {
-    const bool folded = is_duo_folded();
-    const char* want_uuid = folded ? "1C896A2B-F0D7-405C-8D0F-66E4B80AD044"
-                                   : "BF0DC480-5EE2-4EC1-B02B-C75E94759832";
-    const char* legacy_uuid = folded ? "primary" : "primary-1";
+    const bool cover = (active_duo_pipe() == 0u);
+    const char* want_uuid = cover ? "1C896A2B-F0D7-405C-8D0F-66E4B80AD044"
+                                  : "BF0DC480-5EE2-4EC1-B02B-C75E94759832";
+    const char* legacy_uuid = cover ? "primary" : "primary-1";
     for (auto& h : g_hid) {
       if (h.usage_page == page && h.usage == usage &&
           (h.display_uuid == want_uuid || h.display_uuid == legacy_uuid) &&
@@ -3539,29 +3585,66 @@ void orientation_from_host(HidService& d, uint32_t orientation, uint64_t time_ns
   hid_enqueue(d, &q, sizeof q);
 }
 
-// Foldable hinge angle event (IOKit kIOHIDEventTypeHingeAngle = 0x2c / 44):
-// double angleDegrees (+0x10), double mechanicalAngleDegrees (+0x18),
-// double velocityDegreesPerSecond (+0x20), uint8_t state (+0x28: 0 Unknown, 1 Closed, 2 Open).
+// Foldable hinge angle packet (IOKit kIOHIDEventTypeHingeAngle = 0x2c / 44) paired with
+// CoreMotion CLAngleNotifier's 21-byte {0xFF0C, 0x0080} child vendor-defined progress payload.
+// CLAngleNotifier::angleDataFromAngleHIDEvent rejects phase == 0 (requiring 1..5 in options[31:24])
+// and reads float progress (0.0 closed .. 1.0 open) at vendor payload +16 and valid bit 0 at +20,
+// which SBFDevicePoseProvider._handleAngle: checks alongside angleDegrees.
+struct HidHingeQueueEntry {
+  HidEventHeader h;
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  double angle_deg;
+  double mechanical_angle_deg;
+  double velocity_deg_per_s;
+  uint8_t state;
+  uint8_t pad[7];
+  HidEventHeader child_h;
+  uint32_t c_size, c_type, c_options;
+  uint8_t c_depth, c_reserved[3];
+  uint16_t usage_page, usage;
+  uint32_t version, length;
+  uint8_t payload[21];
+  uint8_t c_pad[3];
+} __attribute__((packed));
+static_assert(sizeof(HidHingeQueueEntry) == 156);
+
+void fill_hinge_packet(HidHingeQueueEntry* q, uint64_t ts, uint64_t sender, double angle_deg, uint8_t state) {
+  constexpr uint32_t kPhaseEndedOpt = 4u << 24;  // kIOHIDEventPhaseEnded = 4
+  *q = {};
+  q->h.timestamp = ts;
+  q->h.sender = sender;
+  q->h.options = kPhaseEndedOpt;
+  q->h.event_count = 2;
+  q->size = 48;  // sizeof(IOHIDHingeAngleEventData)
+  q->type = 44;  // kIOHIDEventTypeHingeAngle (0x2c)
+  q->options = kPhaseEndedOpt;
+  q->angle_deg = angle_deg;
+  q->mechanical_angle_deg = angle_deg;
+  q->velocity_deg_per_s = 0.0;
+  q->state = state;
+  q->child_h = q->h;
+  q->child_h.options = 1;
+  q->child_h.event_count = 1;
+  q->c_size = 52;
+  q->c_type = 1;  // kIOHIDEventTypeVendorDefined
+  q->c_options = 1;
+  q->c_depth = 1;
+  q->usage_page = kUsagePageAppleVendorMotion;  // 0xFF0C
+  q->usage = 0x0080;
+  q->length = 21;
+  memcpy(q->payload, &ts, sizeof ts);
+  const float angle_f = static_cast<float>(angle_deg);
+  memcpy(q->payload + 8, &angle_f, sizeof angle_f);
+  const float progress = (state == 1) ? 0.0f : static_cast<float>(std::clamp(angle_deg / 180.0, 0.0, 1.0));
+  memcpy(q->payload + 16, &progress, sizeof progress);
+  q->payload[20] = 1;
+}
+
 void hinge_angle_from_host(HidService& d, double angle_deg, uint8_t state, uint64_t time_ns) {
-  struct {
-    HidEventHeader h;
-    uint32_t size, type, options;
-    uint8_t depth, reserved[3];
-    double angle_deg;
-    double mechanical_angle_deg;
-    double velocity_deg_per_s;
-    uint8_t state;
-    uint8_t pad[7];
-  } __attribute__((packed)) q{};
-  q.h.timestamp = mach_time_of(d.input_time, time_ns);
-  q.h.sender = g_nodes[d.node].id;
-  q.h.event_count = 1;
-  q.size = sizeof q - offsetof(decltype(q), size);
-  q.type = 44;  // kIOHIDEventTypeHingeAngle (0x2c)
-  q.angle_deg = angle_deg;
-  q.mechanical_angle_deg = angle_deg;
-  q.velocity_deg_per_s = 0.0;
-  q.state = state;
+  HidHingeQueueEntry q{};
+  const uint64_t ts = mach_time_of(d.input_time, time_ns);
+  fill_hinge_packet(&q, ts, g_nodes[d.node].id, angle_deg, state);
   hid_enqueue(d, &q, sizeof q);
 }
 
@@ -3768,6 +3851,7 @@ struct ButtonReports {
 ButtonReports* g_buttons;
 pid_t g_button_reader;
 pid_t g_orient_reader;
+pid_t g_hinge_reader;
 
 bool keyboard_visible() {
   if (g_keyboard_node < 0) return true;
@@ -4183,8 +4267,15 @@ void input_from_host(const hostlink::Input& in) {
                                                           : (folded ? 0.0 : 180.0);
     const uint8_t state = folded ? 1 : 2;  // 1 = Closed, 2 = Open
     logf("iokit: fold state -> %s (angle=%.1f)", folded ? "folded" : "unfolded", angle);
-    if (HidService* h = hid_service_for(kUsagePageSensor, kUsageHinge)) {
-      hinge_angle_from_host(*h, angle, state, in.time_ns);
+    if (g_panel_state) {
+      g_panel_state->duo_folded.store(folded, std::memory_order_release);
+      g_panel_state->duo_angle.store(static_cast<float>(angle), std::memory_order_release);
+      shm::wake_all(&g_panel_state->fold_seq);
+    }
+    if (!g_panel_state || g_hinge_reader != getpid()) {
+      if (HidService* h = hid_service_for(kUsagePageSensor, kUsageHinge)) {
+        hinge_angle_from_host(*h, angle, state, in.time_ns);
+      }
     }
   } else if (in.kind == hostlink::Input::kKey && in.a == (kUsagePageTelephony << 16 | kUsageRinger)) {
     // Only emit a HID transition when the switch actually moves: PanelLink sends the
@@ -4353,6 +4444,26 @@ void* deliver_orientation_resync(void*) {
       bool sent2 = target ? send_orient(target) : false;
       logf("ikernel: resync_orientation (%s pid %d): gen=%u pass=%d target=%u disp=%u cur=%u hid=%d",
            proc_path, gpid, cur_resync, pass + 1, target, disp, raw, sent2 ? 1 : 0);
+    }
+  }
+}
+
+void* deliver_hinge_updates(void*) {
+  if (!g_panel_state) return nullptr;
+  uint32_t seen = g_panel_state->fold_seq.load(std::memory_order_acquire);
+  for (;;) {
+    const uint32_t cur = g_panel_state->fold_seq.load(std::memory_order_acquire);
+    if (cur == seen) {
+      shm::wait(&g_panel_state->fold_seq, seen, -1);
+      continue;
+    }
+    seen = cur;
+    const bool folded = g_panel_state->duo_folded.load(std::memory_order_acquire);
+    const double angle = static_cast<double>(g_panel_state->duo_angle.load(std::memory_order_acquire));
+    const uint8_t state = folded ? 1 : 2;
+    std::lock_guard<std::mutex> hold(g_hid_lock);
+    if (auto* h = hid_service_for(kUsagePageSensor, kUsageHinge)) {
+      if (h->queue && h->notify_port) hinge_angle_from_host(*h, angle, state, 0);
     }
   }
 }
@@ -4975,7 +5086,19 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2818: case 2867:  // io_connect_set_notification_port(_64)(type, port, reference)
       if (conn && conforms(g_nodes[conn->node], "IOHIDEventService")) {
         std::lock_guard<std::mutex> hold(g_hid_lock);
-        hid_service(conn->node)->notify_port = rq.nports ? rq.ports[0] : 0;
+        HidService* h = hid_service(conn->node);
+        const uint32_t prev_port = h->notify_port;
+        h->notify_port = rq.nports ? rq.ports[0] : 0;
+        // Seed the initial foldable posture as soon as CLAngleNotifier / backboardd binds
+        // its Mach notification port so boot-time posture never depends on PanelLink race order.
+        if (!prev_port && h->notify_port && h->queue &&
+            h->usage_page == kUsagePageSensor && h->usage == kUsageHinge) {
+          const bool folded = is_duo_folded();
+          const double angle = g_panel_state
+                                   ? static_cast<double>(g_panel_state->duo_angle.load(std::memory_order_acquire))
+                                   : (folded ? 0.0 : 180.0);
+          hinge_angle_from_host(*h, angle, folded ? 1 : 2, 0);
+        }
       }
       return true;
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
@@ -5111,6 +5234,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (create_host_thread(&orient_reader, nullptr, deliver_orientation_resync, nullptr) == 0) {
             pthread_detach(orient_reader);
             g_orient_reader = getpid();
+          }
+        }
+        if (h->usage_page == kUsagePageSensor && h->usage == kUsageHinge &&
+            g_panel_state && g_hinge_reader != getpid()) {
+          pthread_t hinge_reader;
+          if (create_host_thread(&hinge_reader, nullptr, deliver_hinge_updates, nullptr) == 0) {
+            pthread_detach(hinge_reader);
+            g_hinge_reader = getpid();
           }
         }
         hostlink::set_input_sink(input_from_host);
@@ -5398,6 +5529,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           bool any_on = on;
           if (g_panel_state) {
             g_panel_state->pipe_on[pipe_idx & 1u].store(on, std::memory_order_release);
+            if (!on) g_panel_state->has_swapped[pipe_idx & 1u].store(false, std::memory_order_release);
             any_on = duo ? (g_panel_state->pipe_on[0].load(std::memory_order_acquire) ||
                             g_panel_state->pipe_on[1].load(std::memory_order_acquire))
                          : on;
@@ -5408,7 +5540,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             if (identity::mac()) hostlink::cursor_pos(0, 0, 0, 0, fb_w, fb_h, false);
           }
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
-          oscal[0] = 1;
+          // On iPhone Duo, disp0 (pipe 0, primary=0) is the main display (FBSDisplayTypeMain = 0),
+          // while dispsec (pipe 1, primary=1, tagged 0x10000 by backboardd) must report IsMainDisplay = 0
+          // so FrontBoardServices classifies it as FBSDisplayTypeSecondaryInternal (type = 7) instead of
+          // colliding with Main and stalling DockFolderViewService / WidgetRenderer / PosterBoard scenes.
+          oscal[0] = (duo && pipe_idx != 0) ? 0 : 1;
         } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState
           oscal[0] = g_panel_state
                          ? g_panel_state->pipe_on[pipe_idx & 1u].load(std::memory_order_acquire)
@@ -5511,6 +5647,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                  swap.layers.size(), Composer::composes(swap) ? 1 : 0, swap.surface);
           }
           if (!mac || swap.surface || Composer::composes(swap) || !swap.waits.empty() || !swap.signals.empty()) {
+            if (duo && g_panel_state && (swap.surface || Composer::composes(swap))) {
+              g_panel_state->has_swapped[pipe_idx & 1u].store(true, std::memory_order_release);
+            }
             swap_end(std::move(swap));
           }
         }
@@ -5629,26 +5768,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             }
           } else if (page && page->num == kUsagePageSensor && usage && usage->num == kUsageHinge &&
                      !scalars.empty() && scalars[0] == 44) {
-            struct {
-              HidEventHeader h;
-              uint32_t size, type, options;
-              uint8_t depth, reserved[3];
-              double angle_deg;
-              double mechanical_angle_deg;
-              double velocity_deg_per_s;
-              uint8_t state;
-              uint8_t pad[7];
-            } __attribute__((packed)) hq{};
+            HidHingeQueueEntry hq{};
             const bool folded = is_duo_folded();
-            hq.h.timestamp = commpage::absolute_time();
-            hq.h.sender = g_nodes[cn.node].id;
-            hq.h.event_count = 1;
-            hq.size = sizeof hq - offsetof(decltype(hq), size);
-            hq.type = 44;  // kIOHIDEventTypeHingeAngle
-            hq.angle_deg = folded ? 0.0 : 180.0;
-            hq.mechanical_angle_deg = hq.angle_deg;
-            hq.velocity_deg_per_s = 0.0;
-            hq.state = folded ? 1 : 2;
+            const double angle = g_panel_state
+                                     ? static_cast<double>(g_panel_state->duo_angle.load(std::memory_order_acquire))
+                                     : (folded ? 0.0 : 180.0);
+            fill_hinge_packet(&hq, commpage::absolute_time(), g_nodes[cn.node].id, angle, folded ? 1 : 2);
             if (ool_addr && ool_out) {
               if (ool_out < sizeof hq || !vm::range_in_guest(ool_addr, sizeof hq)) { out.ret = kIOReturnBadArgument; return true; }
               memcpy(reinterpret_cast<void*>(ool_addr), &hq, sizeof hq);

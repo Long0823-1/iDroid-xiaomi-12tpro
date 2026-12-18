@@ -37,7 +37,7 @@ type localeSettings struct {
 	Keyboards []string `json:"keyboards,omitempty"`
 }
 
-var kbName = regexp.MustCompile(`^[a-z]{2,3}_[A-Z]{2}$`)
+var kbName = regexp.MustCompile(`^[a-z]{2,3}_[A-Za-z]{2,8}(-[A-Za-z0-9]{1,16})*(@[A-Za-z0-9=;_.-]+)?$`)
 
 // textSizes are the content size categories iOS's Text Size and Larger Text settings choose
 // from (UIKit's preferred content size category, as com.apple.UIKit keeps it).
@@ -127,9 +127,10 @@ func applyLocale(root string, want localeSettings) error {
 		}
 		kbs := append([]any{}, have...)
 		for _, k := range want.Keyboards {
+			base, _, _ := strings.Cut(k, "@")
 			found := false
 			for _, h := range kbs {
-				if hs, ok := h.(string); ok && (hs == k || strings.HasPrefix(hs, k+"@")) {
+				if hs, ok := h.(string); ok && (hs == k || hs == base || strings.HasPrefix(hs, base+"@")) {
 					found = true
 					break
 				}

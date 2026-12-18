@@ -18,7 +18,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v30\n"
+const launchdPruneVersion = "p1-2-v31\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -43,6 +43,9 @@ var launchdDisabledLabels = []string{
 	"com.apple.fairplayd.H2",
 	"com.apple.fairplayd.A2",
 	"com.apple.lskdd",
+	"com.apple.lskdP7d",
+	"com.apple.fairplaydeviceidentityd",
+	"com.apple.alwaysonexclavesd",
 	"com.apple.watchdogd",
 	"com.apple.DumpPanic",
 	"com.apple.dt.remotepairingdeviced",
@@ -78,6 +81,12 @@ var launchdDisabledLabels = []string{
 	"com.apple.driverkitd",
 	"com.apple.appleh13camerad",
 	"com.apple.dietappleh13camerad",
+	"com.apple.appleh16camerad",
+	"com.apple.dietappleh16camerad",
+	"com.apple.dietapplecamerad",
+	"com.apple.cameraispd",
+	"com.apple.restorecameraispd",
+	"com.apple.fdrhelper",
 	"com.apple.uarpassetmanagerd",
 	"com.apple.uarpd",
 	"com.apple.uarphidd",

@@ -882,8 +882,8 @@ func TestDuoDualDisplayRegistry(t *testing.T) {
 		},
 	}
 	reg := buildRegistry(dt, false)
-	if got := stampFor(dt); got != "duo-3\n" {
-		t.Fatalf("stampFor = %q, want duo-3", got)
+	if got := stampFor(dt); got != duoRegistryVersion {
+		t.Fatalf("stampFor = %q, want %q", got, duoRegistryVersion)
 	}
 	var find func(n *regNode, name string) *regNode
 	find = func(n *regNode, name string) *regNode {
@@ -948,7 +948,7 @@ func TestDuoDualDisplayRegistry(t *testing.T) {
 			touchUUIDs[uuid]++
 		} else if pg == vNum(0x0D) && us == vNum(0x20) {
 			stylusUUIDs[uuid]++
-		} else if pg == vNum(0x20) && us == vNum(0x86) {
+		} else if pg == vNum(0x20) && us == vNum(0xE4) {
 			hasHinge = true
 		} else if pg == vNum(0x01) && us == vNum(0x02) {
 			sr, _ := svc.props.get("HIDScrollResolution")
