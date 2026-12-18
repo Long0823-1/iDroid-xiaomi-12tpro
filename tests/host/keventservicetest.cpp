@@ -239,7 +239,7 @@ void rearmed() {
 // KN_DEFERDELETE regression (Sileo APTWrapper pipe source cancel while event is in-flight):
 // EV_DELETE on a disabled EV_DISPATCH2 knote returns EINPROGRESS (36); when the workloop
 // servicer returns with EV_ENABLE (without EV_DELETE), the kernel must emit EV_DELETE|EV_ONESHOT
-// and drop the knote instead of re-enabling it. Also test synchronous kevent_id drain.
+// and drop the knote instead of re-enabling it. Also guard against kevent_id draining MACH_RCV_MSG workloop knotes (cfprefsd fault 0x28).
 void defer_delete_workloop() {
   int pfd[2] = {-1, -1};
   check(pipe(pfd) == 0, "defer_delete pipe");
@@ -292,16 +292,59 @@ void defer_delete_workloop() {
   check(!r.err && r.v0 == 1 && (err_out.flags & 0x4000) && err_out.data == 2 /*ENOENT*/,
         "defer_delete dropped knote after acknowledgement");
 
-  // 2. Owned workloop synchronous drain via kevent_id(..., KEVENT_FLAG_IMMEDIATE) without ERROR_EVENTS.
-  constexpr uint64_t kOwnedWl = 0x7702;
-  Event user_ev{888, -10 /*EVFILT_USER*/, static_cast<uint16_t>(0x1 | 0x4 | kDisp2),
-                0x400, 0xcafebabeULL, 0x01000000 /*NOTE_TRIGGER*/, 0, 0, {}};
-  Event sync_out{};
-  uint64_t poll_args[8] = {kOwnedWl, reinterpret_cast<uint64_t>(&user_ev), 1,
-                           reinterpret_cast<uint64_t>(&sync_out), 1, 0, 0, 0x1 /*KEVENT_FLAG_IMMEDIATE*/};
-  r = kevent::kevent(ctx, 375, poll_args);
-  check(!r.err && r.v0 == 1 && sync_out.id == 888 && sync_out.udata == 0xcafebabeULL,
-        "kevent_id KEVENT_FLAG_IMMEDIATE synchronously collects ready source event");
+  // 2. kevent_id EV_ENABLE on a defer_delete knote + redundant EV_DELETE before workloop_collect.
+  constexpr uint64_t kWl2 = 0x7702;
+  b = {};
+  check(serve(kWl2, kSelf, &add, 1, b) == 0 || b.events[0].id == static_cast<uint64_t>(pfd[0]),
+        "defer_delete_2 register");
+  if (b.events[0].id != static_cast<uint64_t>(pfd[0])) {
+    for (int tries = 0; tries < 200; ++tries) {
+      if (serve(kWl2, kSelf, nullptr, 0, b) == 1) break;
+      usleep(1000);
+    }
+  }
+  uint64_t del2_args[8] = {kWl2, reinterpret_cast<uint64_t>(&del), 1,
+                           reinterpret_cast<uint64_t>(&err_out), 1, 0, 0, 0x1 | 0x2};
+  err_out = {};
+  r = kevent::kevent(ctx, 375, del2_args);
+  check(!r.err && r.v0 == 1 && (err_out.flags & 0x4000) && err_out.data == 36,
+        "defer_delete_2 initial EINPROGRESS");
+  uint64_t en2_args[8] = {kWl2, reinterpret_cast<uint64_t>(&reenable), 1,
+                          reinterpret_cast<uint64_t>(&err_out), 1, 0, 0, 0x1};
+  err_out = {};
+  r = kevent::kevent(ctx, 375, en2_args);
+  check(!r.err && r.v0 == 0, "kevent_id EV_ENABLE without ERROR_EVENTS does not drain workloop");
+  err_out = {};
+  r = kevent::kevent(ctx, 375, del2_args);
+  check(!r.err && r.v0 == 1 && (err_out.flags & 0x4000) && err_out.data == 36,
+        "defer_delete_2 second EV_DELETE before collection still returns EINPROGRESS");
+  ack = {};
+  n = serve(kWl2, kSelf, nullptr, 0, ack, true);
+  check(n == 1 && (ack.events[0].flags & (0x2 | 0x10)) == (0x2 | 0x10),
+        "defer_delete_2 workloop_collect delivers EV_DELETE|EV_ONESHOT");
+  check(serve(kWl2, kSelf, nullptr, 0, ack, true) == 0, "defer_delete_2 release servicer");
+
+  // 3. cfprefsd/libxpc regression: kevent_id(..., KEVENT_FLAG_IMMEDIATE) without ERROR_EVENTS and
+  // with data_out == 0 on an active EVFILT_MACHPORT (MACH_RCV_MSG) workloop must NOT call
+  // collect()/receive_into() (which aborts in this test double and crashed cfprefsd at fault 0x28).
+  constexpr uint64_t kXpcWl = 0x7703;
+  message = true;
+  Event xpc_port{0x3503, -8 /*EVFILT_MACHPORT*/, static_cast<uint16_t>(0x1 | 0x4 | kDisp2 | 0x200),
+                 0x400, 0xa8100c440ULL, 0x7000a0e /*includes MACH_RCV_MSG*/, 0, 0, {}};
+  Event xpc_out{};
+  uint64_t xpc_args[8] = {kXpcWl, reinterpret_cast<uint64_t>(&xpc_port), 1,
+                          reinterpret_cast<uint64_t>(&xpc_out), 1, 0 /*data_out=NULL*/, 0,
+                          0x1 /*KEVENT_FLAG_IMMEDIATE without ERROR_EVENTS*/};
+  r = kevent::kevent(ctx, 375, xpc_args);
+  check(!r.err && r.v0 == 0,
+        "kevent_id without ERROR_EVENTS never drains MACH_RCV_MSG port with NULL data_out");
+  Event xpc_del{0x3503, -8, static_cast<uint16_t>(0x2 | 0x4 | kDisp2),
+                0x400, 0xa8100c440ULL, 0, 0, 0, {}};
+  uint64_t xpc_del_args[8] = {kXpcWl, reinterpret_cast<uint64_t>(&xpc_del), 1,
+                              reinterpret_cast<uint64_t>(&xpc_out), 1, 0, 0, 0x1 | 0x2};
+  r = kevent::kevent(ctx, 375, xpc_del_args);
+  check(!r.err && r.v0 == 0, "xpc machport knote cleanup");
+  message = false;
 
   close(pfd[0]);
   close(pfd[1]);
