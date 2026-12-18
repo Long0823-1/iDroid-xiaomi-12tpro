@@ -932,10 +932,8 @@ static void repairSileoDpkgTriggers(void) {
 
   NSString* triggersInfoPath = @"/private/var/jb/Library/dpkg/info/org.coolstar.sileo.triggers";
   NSString* wantTriggers =
-      @"interest-noawait /Library/MobileSubstrate/DynamicLibraries
-"
-       "interest-noawait /var/jb/Library/MobileSubstrate/DynamicLibraries
-";
+      @"interest-noawait /Library/MobileSubstrate/DynamicLibraries\n"
+       "interest-noawait /var/jb/Library/MobileSubstrate/DynamicLibraries\n";
   NSString* curTriggers = [NSString stringWithContentsOfFile:triggersInfoPath
                                                     encoding:NSUTF8StringEncoding
                                                        error:nil];
@@ -948,18 +946,12 @@ static void repairSileoDpkgTriggers(void) {
 
   NSString* postinstPath = @"/private/var/jb/Library/dpkg/info/org.coolstar.sileo.postinst";
   NSString* wantPostinst =
-      @"#!/var/jb/bin/sh
-"
-       "if [ "${1:-}" = "triggered" ] && [ -n "${CYDIA:-}" ]; then
-"
-       "  set -- $CYDIA
-"
-       "  echo "finish:restart" >&"$1"
-"
-       "fi
-"
-       "exit 0
-";
+      @"#!/var/jb/bin/sh\n"
+       "if [ \"${1:-}\" = \"triggered\" ] && [ -n \"${CYDIA:-}\" ]; then\n"
+       "  set -- $CYDIA\n"
+       "  echo \"finish:restart\" >&\"$1\"\n"
+       "fi\n"
+       "exit 0\n";
   NSString* curPostinst = [NSString stringWithContentsOfFile:postinstPath
                                                     encoding:NSUTF8StringEncoding
                                                        error:nil];
@@ -987,15 +979,11 @@ static void repairSileoDpkgTriggers(void) {
   };
   BOOL changed = NO;
   for (size_t i = 0; i < sizeof(kEntries) / sizeof(kEntries[0]); ++i) {
-    NSString* line = [kEntries[i] stringByAppendingString:@"
-"];
+    NSString* line = [kEntries[i] stringByAppendingString:@"\n"];
     if (![nextFileTrig hasPrefix:line] &&
-        ![nextFileTrig containsString:[@"
-" stringByAppendingString:line]]) {
-      if (nextFileTrig.length > 0 && ![nextFileTrig hasSuffix:@"
-"]) {
-        [nextFileTrig appendString:@"
-"];
+        ![nextFileTrig containsString:[@"\n" stringByAppendingString:line]]) {
+      if (nextFileTrig.length > 0 && ![nextFileTrig hasSuffix:@"\n"]) {
+        [nextFileTrig appendString:@"\n"];
       }
       [nextFileTrig appendString:line];
       changed = YES;
