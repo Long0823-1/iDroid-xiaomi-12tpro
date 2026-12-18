@@ -493,13 +493,31 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	// with firmware and calibration that are not here; a touch screen that reports
 	// finished digitizer events is what the host's touches amount to. Buttons: the side
 	// and volume buttons, keys of the consumer page.
-	services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
+	if duo {
+		// iPhone Duo binds touch and stylus digitizers to "primary" (disp0 cover, 1398x2034)
+		// and "primary-1" (dispsec inner, 1878x2670) via backboardd's "displayUUID" property.
+		services = append(services,
+			hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04,
+				vDict{{"DisplayIntegrated", vBool(true)}, {"displayUUID", vStr("primary")}}),
+			hidService(id, "touchscreen-secondary", "Touchscreen", 0x0D, 0x04,
+				vDict{{"DisplayIntegrated", vBool(true)}, {"displayUUID", vStr("primary-1")}}),
+		)
+	} else {
+		services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
+	}
 	services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
 	// Apple Pencil stylus, mouse pointer, and motion sensors (iPhone and iPad).
 	// External USB keyboard (0x01/0x06) is published dynamically by ikernel only when a
 	// physical keyboard is attached (--hw-keyboard) so iOS keeps the on-screen keyboard visible.
 	if !watch {
-		services = append(services, stylusService(id))
+		if duo {
+			services = append(services,
+				stylusServiceForDisplay(id, "stylus", "primary"),
+				stylusServiceForDisplay(id, "stylus-secondary", "primary-1"),
+			)
+		} else {
+			services = append(services, stylusService(id))
+		}
 		services = append(services, hidService(id, "pointer", "iDroid Mouse", 0x01, 0x02, vDict{
 			{"Built-In", vBool(false)}, {"Transport", vStr("USB")},
 			{"PointerResolution", vNum(400 << 16)},
@@ -569,20 +587,53 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 		}
 	}
 	if duo {
-		// Drop external DisplayPort pipes that have no IOMobileFramebufferShim attached.
+		// Drop external DisplayPort pipes that have no IOMobileFramebufferShim attached, and
+		// normalize both internal display pipes (disp0 cover 1398x2034, dispsec inner 1878x2670)
+		// and product/display1's virtual rotation (0 instead of the physical 270-degree panel mount).
 		for _, ext := range []string{"dispext0", "dcpext0", "dcpext0-expert", "dart-dcpext0", "dart-dispext0",
 			"dart-dispext0-isoc", "admac-dispext0", "admac-dispext0-ced-ssw"} {
 			drop(tree, ext)
 		}
+		if disp0 := find(tree, "disp0"); disp0 != nil {
+			disp0.props.del("display-timing-info")
+			disp0.props.set("canvas-width", vData(u32(1398)))
+			disp0.props.set("canvas-height", vData(u32(2034)))
+		}
+		if dispsec := find(tree, "dispsec"); dispsec != nil {
+			dispsec.props.del("display-timing-info")
+			dispsec.props.set("canvas-width", vData(u32(1878)))
+			dispsec.props.set("canvas-height", vData(u32(2670)))
+		}
+		if display0 := find(tree, "display0"); display0 != nil {
+			display0.props.set("display-rotation", vData(u32(0)))
+		}
+		if display1 := find(tree, "display1"); display1 != nil {
+			display1.props.set("display-rotation", vData(u32(0)))
+		}
 	}
-	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
-	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
+	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0, plus dispsec
+	// on iPhone Duo where IOMobileFramebuffer names primary=0 "primary" and primary=1 "primary-1").
 	if disp0 := find(tree, "disp0"); disp0 != nil {
+		fbProps := vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
+			{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)},
+			{"IOMFBNumLayers", framebufferLayers()}}
+		if duo {
+			fbProps.set("external", vBool(false))
+			fbProps.set("primary", vU32(0))
+		}
 		disp0.children = append(disp0.children, &regNode{name: "disp0", class: "IOMobileFramebufferShim",
 			chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
-			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
-				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)},
-				{"IOMFBNumLayers", framebufferLayers()}}})
+			props: fbProps})
+	}
+	if duo {
+		if dispsec := find(tree, "dispsec"); dispsec != nil {
+			dispsec.children = append(dispsec.children, &regNode{name: "dispsec", class: "IOMobileFramebufferShim",
+				chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
+				props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
+					{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)},
+					{"external", vBool(false)}, {"primary", vU32(1)},
+					{"IOMFBNumLayers", framebufferLayers()}}})
+		}
 	}
 	// On the OLED phone the same interface is a virtual control, not a claim
 	// about the physical panel. Without it CoreBrightness ignores slider changes.
@@ -763,13 +814,21 @@ func hidService(id *ids, name, product string, page, usage uint64, extra vDict) 
 // fed by the host's sensors.
 // Apple Pencil stylus digitizer service (HID Digitizers page 0x0D, Stylus 0x20 / Pen 0x02).
 func stylusService(id *ids) *regNode {
-	return hidService(id, "stylus", "Apple Pencil", 0x0D, 0x20, vDict{
+	return stylusServiceForDisplay(id, "stylus", "")
+}
+
+func stylusServiceForDisplay(id *ids, name, displayUUID string) *regNode {
+	extra := vDict{
 		{"DisplayIntegrated", vBool(true)},
 		{"DeviceUsagePairs", vArray{
 			vDict{{"DeviceUsagePage", vNum(0x0D)}, {"DeviceUsage", vNum(0x20)}},
 			vDict{{"DeviceUsagePage", vNum(0x0D)}, {"DeviceUsage", vNum(0x02)}},
 		}},
-	})
+	}
+	if displayUUID != "" {
+		extra.set("displayUUID", vStr(displayUUID))
+	}
+	return hidService(id, name, "Apple Pencil", 0x0D, 0x20, extra)
 }
 
 func motionServices(id *ids) []*regNode {
@@ -902,7 +961,7 @@ const macRegistryVersion = "mac-5\n"
 const padRegistryVersion = "4\n"
 
 // And of an iPhone Duo's tree.
-const duoRegistryVersion = "duo-1\n"
+const duoRegistryVersion = "duo-2\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {

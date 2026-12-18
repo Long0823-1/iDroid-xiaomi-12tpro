@@ -773,6 +773,15 @@ static void serve(int fd) {
       AHardwareBuffer* buffer = NULL;
       if (AHardwareBuffer_recvHandleFromUnixSocket(fd, &buffer) != 0 || !buffer) break;
       pthread_mutex_lock(&g_lock);
+      // When the GPU host replaces its AImageReader for a new scanout resolution (e.g. iPhone Duo
+      // folding between 1878x2670 and 1398x2034), flush retired-resolution slots so new buffer IDs
+      // fill free slots 0..7 without id % kBuffers hash collisions.
+      for (int i = 0; i < kBuffers; ++i) {
+        if (g_buffers[i].buffer && (g_buffers[i].width != p.c || g_buffers[i].height != p.d)) {
+          AHardwareBuffer_release(g_buffers[i].buffer);
+          g_buffers[i].buffer = NULL;
+        }
+      }
       int slot = -1;
       for (int i = 0; i < kBuffers; ++i)
         if (g_buffers[i].buffer && g_buffers[i].id == id) slot = i;

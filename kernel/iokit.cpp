@@ -64,12 +64,50 @@ int g_touch_rotate = 0;
 bool g_hw_keyboard = false;
 
 namespace {
-std::atomic<bool>* g_panel_on;
+constexpr uint32_t kDuoFoldedW = 1398, kDuoFoldedH = 2034, kDuoFoldedPpi = 460;
+constexpr uint32_t kDuoUnfoldedW = 1878, kDuoUnfoldedH = 2670, kDuoUnfoldedPpi = 430;
+
+struct PanelState {
+  std::atomic<bool> pipe_on[2];
+  std::atomic<bool> duo_folded;
+  PanelState(bool initial_folded) : duo_folded(initial_folded) {
+    pipe_on[0].store(true, std::memory_order_relaxed);
+    pipe_on[1].store(true, std::memory_order_relaxed);
+  }
+};
+PanelState* g_panel_state = nullptr;
+
+bool is_duo_folded() {
+  return g_panel_state && g_panel_state->duo_folded.load(std::memory_order_acquire);
 }
 
+uint32_t active_duo_pipe() {
+  return is_duo_folded() ? 0u : 1u;
+}
+
+void active_panel_geometry(uint32_t* w, uint32_t* h, uint32_t* ppi) {
+  if (identity::duo()) {
+    if (is_duo_folded()) {
+      *w = kDuoFoldedW;
+      *h = kDuoFoldedH;
+      *ppi = kDuoFoldedPpi;
+    } else {
+      *w = kDuoUnfoldedW;
+      *h = kDuoUnfoldedH;
+      *ppi = kDuoUnfoldedPpi;
+    }
+    return;
+  }
+  *w = g_panel_width ? g_panel_width : identity::get().panel_width;
+  *h = g_panel_height ? g_panel_height : identity::get().panel_height;
+  *ppi = g_panel_ppi ? g_panel_ppi : identity::get().panel_ppi;
+}
+}  // namespace
+
 void init_panel_power() {
-  // As iBoot leaves the display. All IOMobileFramebuffer clients see the same panel.
-  g_panel_on = new (shm::alloc(sizeof(*g_panel_on))) std::atomic<bool>(true);
+  // As iBoot leaves the display. All IOMobileFramebuffer clients see the same shared panel state.
+  const bool initial_folded = (g_panel_width == kDuoFoldedW && g_panel_height == kDuoFoldedH);
+  g_panel_state = new (shm::alloc(sizeof(*g_panel_state))) PanelState(initial_folded);
 }
 
 namespace {
@@ -856,8 +894,67 @@ void add_virtual_services() {
       }
       publish(std::move(h));
     };
-    publish_hid("stylus", "Apple Pencil", "SPI", true, 0x0D, 0x20, {{0x0D, 0x20}, {0x0D, 0x02}},
-                {{"DisplayIntegrated", make_bool(true)}, {"ProductID", make_num(0x0265)}});
+    if (identity::duo()) {
+      auto has_hid_uuid = [&](uint64_t page, uint64_t usage, const char* uuid) {
+        for (const auto& nd : g_nodes) {
+          const Value* p = nd.props.get("PrimaryUsagePage");
+          const Value* u = nd.props.get("PrimaryUsage");
+          const Value* du = nd.props.get("displayUUID");
+          if (p && u && du && p->t == Value::kNumber && u->t == Value::kNumber && du->t == Value::kString &&
+              p->num == page && u->num == usage && du->s == uuid && conforms(nd, "IOHIDEventService"))
+            return true;
+        }
+        return false;
+      };
+      // Upgrade any legacy single-display touchscreen/stylus without displayUUID to "primary".
+      for (auto& nd : g_nodes) {
+        if (!conforms(nd, "IOHIDEventService") || nd.props.get("displayUUID")) continue;
+        const Value* p = nd.props.get("PrimaryUsagePage");
+        const Value* u = nd.props.get("PrimaryUsage");
+        if (p && u && p->t == Value::kNumber && u->t == Value::kNumber &&
+            p->num == 0x0D && (u->num == 0x04 || u->num == 0x20)) {
+          nd.props.dict.emplace_back("displayUUID", str("primary"));
+        }
+      }
+      auto publish_duo_hid = [&](const char* name, const char* product, uint64_t page, uint64_t usage,
+                                 std::initializer_list<std::pair<uint64_t, uint64_t>> pairs,
+                                 const char* uuid, uint64_t pid) {
+        if (has_hid_uuid(page, usage, uuid)) return;
+        Node h;
+        h.name = name;
+        h.cls = "IOHIDEventDriver";
+        h.chain = {"IOHIDEventDriver", "IOHIDEventService", "IOService", "IORegistryEntry", "OSObject"};
+        h.props.t = Value::kDict;
+        h.props.dict = {
+            {"IOClass", str("IOHIDEventDriver")},
+            {"IOProviderClass", str("IOHIDInterface")},
+            {"IOUserClientClass", str("IOHIDEventServiceUserClient")},
+            {"HIDServiceSupport", make_bool(true)},
+            {"Built-In", make_bool(true)},
+            {"Transport", str("SPI")},
+            {"Product", str(product)},
+            {"Manufacturer", str("Apple Inc.")},
+            {"VendorID", make_num(0x05AC)},
+            {"ProductID", make_num(pid)},
+            {"LocationID", make_num(0)},
+            {"PrimaryUsagePage", make_num(page)},
+            {"PrimaryUsage", make_num(usage)},
+            {"DeviceUsagePairs", make_usage_pairs(pairs)},
+            {"ReportInterval", make_num(8333)},
+            {"DisplayIntegrated", make_bool(true)},
+            {"displayUUID", str(uuid)},
+        };
+        publish(std::move(h));
+      };
+      publish_duo_hid("touchscreen", "Touchscreen", 0x0D, 0x04, {{0x0D, 0x04}}, "primary", 0);
+      publish_duo_hid("touchscreen-secondary", "Touchscreen", 0x0D, 0x04, {{0x0D, 0x04}}, "primary-1", 0);
+      publish_duo_hid("stylus", "Apple Pencil", 0x0D, 0x20, {{0x0D, 0x20}, {0x0D, 0x02}}, "primary", 0x0265);
+      publish_duo_hid("stylus-secondary", "Apple Pencil", 0x0D, 0x20, {{0x0D, 0x20}, {0x0D, 0x02}}, "primary-1", 0x0265);
+      publish_hid("hinge", "Hinge Angle", "SPI", true, 0x20, 0x86, {{0x20, 0x86}}, {});
+    } else {
+      publish_hid("stylus", "Apple Pencil", "SPI", true, 0x0D, 0x20, {{0x0D, 0x20}, {0x0D, 0x02}},
+                  {{"DisplayIntegrated", make_bool(true)}, {"ProductID", make_num(0x0265)}});
+    }
     // Canonicalize the external USB keyboard HID service (0x01/0x06) into a single dynamically
     // hot-pluggable node (g_keyboard_node). Strip any baked-in (0x01, 0x06) node from previously
     // prepared registries first, then publish our canonical node whose runtime visibility is
@@ -1202,24 +1299,139 @@ void set_prop(Value& dict, const char* key, Value val) {
   dict.dict.emplace_back(key, std::move(val));
 }
 
+void fb_panel_for_node(int node, uint32_t* w, uint32_t* h, uint32_t* ppi, uint32_t* pipe_idx) {
+  uint32_t idx = 0;
+  if (node >= 0 && static_cast<size_t>(node) < g_nodes.size()) {
+    const Node& nd = g_nodes[node];
+    if (const Value* pv = nd.props.get("primary"); pv && pv->t == Value::kNumber) {
+      idx = static_cast<uint32_t>(pv->num);
+    } else if (nd.name == "dispsec" ||
+               (nd.parent >= 0 && static_cast<size_t>(nd.parent) < g_nodes.size() &&
+                g_nodes[nd.parent].name == "dispsec")) {
+      idx = 1;
+    }
+  }
+  if (pipe_idx) *pipe_idx = idx;
+  if (identity::duo()) {
+    if (idx == 0) {
+      *w = kDuoFoldedW;
+      *h = kDuoFoldedH;
+      *ppi = kDuoFoldedPpi;
+    } else {
+      *w = kDuoUnfoldedW;
+      *h = kDuoUnfoldedH;
+      *ppi = kDuoUnfoldedPpi;
+    }
+    return;
+  }
+  *w = kPanelWidth;
+  *h = kPanelHeight;
+  *ppi = kPanelPpi ? kPanelPpi : 227;
+}
+
+// Normalizes iPhone Duo's dual-display DeviceTree pipes (disp0 cover 1398x2034 "primary" and
+// dispsec inner 1878x2670 "primary-1") and product/display1's virtual rotation (0 instead of 270),
+// upgrading even registries prepared by an older fwprep before sync_display_timing runs.
+void normalize_duo_displays() {
+  if (!identity::duo()) return;
+  auto u32_data = [](uint32_t val) {
+    Value v;
+    v.t = Value::kData;
+    v.s.assign(reinterpret_cast<const char*>(&val), sizeof val);
+    return v;
+  };
+  auto str_val = [](const char* s) {
+    Value v;
+    v.t = Value::kString;
+    v.s = s;
+    return v;
+  };
+  auto bool_val = [](bool b) {
+    Value v;
+    v.t = Value::kBool;
+    v.b = b;
+    return v;
+  };
+  auto fb_layers = [&]() {
+    Value d;
+    d.t = Value::kDict;
+    set_prop(d, "MaxNumLayers", make_num(1, 32));
+    set_prop(d, "FullFrameRequired", bool_val(true));
+    return d;
+  };
+  int disp0_dt = -1, dispsec_dt = -1;
+  bool has_disp0_fb = false, has_dispsec_fb = false;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    Node& n = g_nodes[i];
+    if (n.id > top) top = n.id;
+    if ((n.planes & 2) && n.name == "disp0") {
+      disp0_dt = static_cast<int>(i);
+      set_prop(n.props, "canvas-width", u32_data(kDuoFoldedW));
+      set_prop(n.props, "canvas-height", u32_data(kDuoFoldedH));
+    } else if ((n.planes & 2) && n.name == "dispsec") {
+      dispsec_dt = static_cast<int>(i);
+      set_prop(n.props, "canvas-width", u32_data(kDuoUnfoldedW));
+      set_prop(n.props, "canvas-height", u32_data(kDuoUnfoldedH));
+    } else if ((n.planes & 2) && (n.name == "display0" || n.name == "display1")) {
+      set_prop(n.props, "display-rotation", u32_data(0));
+    } else if (n.cls == "IOMobileFramebufferShim") {
+      const bool is_sec = (n.name == "dispsec" ||
+                           (n.parent >= 0 && static_cast<size_t>(n.parent) < g_nodes.size() &&
+                            g_nodes[n.parent].name == "dispsec"));
+      set_prop(n.props, "external", bool_val(false));
+      set_prop(n.props, "IOMFBDisplayExternal", bool_val(false));
+      set_prop(n.props, "primary", make_num(is_sec ? 1 : 0, 32));
+      if (is_sec) has_dispsec_fb = true;
+      else has_disp0_fb = true;
+    }
+  }
+  auto attach_fb = [&](int parent_idx, const char* nm, uint32_t primary_idx) {
+    if (parent_idx < 0) return;
+    int idx = static_cast<int>(g_nodes.size());
+    Node fb;
+    fb.name = nm;
+    fb.cls = "IOMobileFramebufferShim";
+    fb.chain = {"IOMobileFramebufferShim", "IOMobileFramebuffer", "IOService", "IORegistryEntry", "OSObject"};
+    fb.id = ++top;
+    fb.planes = 1;
+    fb.parent = parent_idx;
+    fb.props.t = Value::kDict;
+    fb.props.dict = {
+        {"IOClass", str_val("IOMobileFramebufferShim")},
+        {"IOProviderClass", str_val("AppleARMIODevice")},
+        {"IOUserClientClass", str_val("IOMobileFramebufferUserClient")},
+        {"IOMFBDisplayExternal", bool_val(false)},
+        {"external", bool_val(false)},
+        {"primary", make_num(primary_idx, 32)},
+        {"IOMFBNumLayers", fb_layers()},
+    };
+    g_nodes[parent_idx].children.push_back(idx);
+    g_nodes.push_back(std::move(fb));
+  };
+  if (!has_disp0_fb) attach_fb(disp0_dt, "disp0", 0);
+  if (!has_dispsec_fb) attach_fb(dispsec_dt, "dispsec", 1);
+}
+
 void sync_display_timing() {
-  if (!g_panel_width && !g_panel_height && hostlink::g_refresh_hz <= 0) return;
+  const bool duo = identity::duo();
+  if (!duo && !g_panel_width && !g_panel_height && hostlink::g_refresh_hz <= 0) return;
   auto find_mut = [](Value& dict, const char* key) -> Value* {
     if (dict.t != Value::kDict) return nullptr;
     for (auto& kv : dict.dict)
       if (kv.first == key) return &kv.second;
     return nullptr;
   };
-  const uint32_t w = kPanelWidth;
-  const uint32_t h = kPanelHeight;
-  const uint32_t ppi = kPanelPpi ? kPanelPpi : 227;
   const uint32_t hz = hostlink::g_refresh_hz > 0 ? static_cast<uint32_t>(hostlink::g_refresh_hz) : 0;
-  for (auto& n : g_nodes) {
+  for (size_t ni = 0; ni < g_nodes.size(); ++ni) {
+    auto& n = g_nodes[ni];
     if (n.cls != "IOMobileFramebufferShim") continue;
+    uint32_t w = 0, h = 0, ppi = 227;
+    fb_panel_for_node(static_cast<int>(ni), &w, &h, &ppi, nullptr);
     Value* timings = find_mut(n.props, "TimingElements");
     if (!timings || timings->t != Value::kArray || timings->arr.empty()) continue;
     Value& elem = timings->arr[0];
-    if (g_panel_width && g_panel_height) {
+    if (duo || (g_panel_width && g_panel_height)) {
       if (Value* ha = find_mut(elem, "HorizontalAttributes")) {
         set_prop(*ha, "Active", make_num(w, 32));
         set_prop(*ha, "Total", make_num(w + 80, 32));
@@ -1561,6 +1773,7 @@ void load() {
           v.s[0] = static_cast<char>(identity::display_scale());
     }
   }
+  normalize_duo_displays();
   sync_display_timing();
   clamp_backlight_edr();
   size_disk();
@@ -2142,6 +2355,8 @@ struct SwapLayer {
 struct Swap {
   uint32_t id = 0;
   uint32_t surface = 0;
+  uint32_t pipe_idx = 0;   // 0 = disp0 ("primary"), 1 = dispsec ("primary-1") on iPhone Duo
+  bool duo_multi = false;  // true on dual-display iPhone Duo
   std::vector<SwapLayer> layers;  // bottom first
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
@@ -2201,12 +2416,15 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   const bool changed = surface_id != g_front.id;
   hostlink::Picture picture{};
   const bool valid = surface_id && (!changed || prepare_picture(swap_id, surface_id, &picture));
+  const uint32_t pic_w = valid ? (changed ? picture.width : g_front.picture.width) : 0u;
+  const uint32_t pic_h = valid ? (changed ? picture.height : g_front.picture.height) : 0u;
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
   Result result = Result::Separate;
   if (swap && valid && combine && swap->waits.size() == 1 && swap->signals.size() == 1) {
     const auto& w = swap->waits.front();
     const auto& s = swap->signals.front();
-    result = gpu::swap_surface(surface_id, swap->queued_ns, period_ns, w.name, w.value, kSwapWaitMs, s.name, s.value);
+    result = gpu::swap_surface(surface_id, swap->queued_ns, period_ns, w.name, w.value, kSwapWaitMs,
+                               s.name, s.value, pic_w, pic_h);
     if (result == Result::WaitFailed) wait_failed(swap_id, w);
     if (result == Result::Released) {
       swap->signals.clear();
@@ -2236,7 +2454,7 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   bool copied = result == Result::Copied || result == Result::Released;
   bool on_host = copied || result == Result::Held;
   if (swap && (result == Result::Separate || result == Result::WaitFailed))
-    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns);
+    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns, pic_w, pic_h);
   // A picture the panel link carries (one the CPU made: the host holds no texture of it) is
   // shown only where the host's display lets go of the GPU picture it showed before.
   if (!swap && g_front_on_host.load()) gpu::present_surface(0);
@@ -2440,6 +2658,15 @@ void* show_swaps(void*) {
       shown.clear();
       continue;
     }
+    if (swap.duo_multi && swap.pipe_idx != active_duo_pipe()) {
+      // Drain events and release surface holds on the inactive foldable pipe so QuartzCore's
+      // IOMFBDisplay swap thread never stalls while the other display owns host scanout.
+      for (const SwapEvent& e : swap.waits)
+        if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap.id, e);
+      if (swap.held) iosurface::unhold(swap.surface);
+      for (const SwapEvent& e : swap.signals) gpu::event_signal(e.name, e.value);
+      continue;
+    }
     const bool trace_frames = log_on(Log::kFrames);
     const uint64_t taken_ms = trace_frames ? frames_now_ms() : 0;
     const bool composed = Composer::composes(swap);
@@ -2571,6 +2798,7 @@ void swap_end(Swap swap) {
   if (is_eventless_swap(swap)) {
     const bool replaces_frame = presentable_surface || Composer::composes(swap);
     while (!g_swaps.empty() && is_eventless_swap(g_swaps.back()) &&
+           g_swaps.back().pipe_idx == swap.pipe_idx &&
            (replaces_frame || (!g_swaps.back().surface && !Composer::composes(g_swaps.back())))) {
       dropped.push_back(std::move(g_swaps.back()));
       g_swaps.pop_back();
@@ -2718,6 +2946,7 @@ constexpr uint32_t kUsagePageTelephony = 0x0B, kUsageTelephonyPhone = 0x01, kUsa
 struct HidService {
   int node = -1;
   uint32_t usage_page = 0, usage = 0;  // PrimaryUsagePage, PrimaryUsage: which of the host's events it reports
+  std::string display_uuid;      // backboardd's "displayUUID" ("primary" / "primary-1" on iPhone Duo)
   uint32_t* queue = nullptr;     // mapped in the guest (this process is its only client)
   uint32_t notify_port = 0;      // the client's receive right, by name
   uint64_t input_time = 0;       // the mach time of its latest event: its queue's times do not go back
@@ -2749,6 +2978,7 @@ HidService* hid_service(int node) {
   h.node = node;
   if (const Value* v = g_nodes[node].props.get("PrimaryUsagePage")) h.usage_page = static_cast<uint32_t>(v->num);
   if (const Value* v = g_nodes[node].props.get("PrimaryUsage")) h.usage = static_cast<uint32_t>(v->num);
+  if (const Value* v = g_nodes[node].props.get("displayUUID"); v && v->t == Value::kString) h.display_uuid = v->s;
   g_hid.push_back(h);
   return &g_hid.back();
 }
@@ -2757,6 +2987,22 @@ HidService* hid_service_for(uint32_t page, uint32_t usage) {
   for (auto& h : g_hid)
     if (h.usage_page == page && h.usage == usage) return &h;
   return nullptr;
+}
+
+HidService* hid_service_for_active_display(uint32_t page, uint32_t usage) {
+  if (identity::duo()) {
+    const char* want_uuid = is_duo_folded() ? "primary" : "primary-1";
+    for (auto& h : g_hid) {
+      if (h.usage_page == page && h.usage == usage && h.display_uuid == want_uuid &&
+          h.queue && h.notify_port)
+        return &h;
+    }
+    for (auto& h : g_hid) {
+      if (h.usage_page == page && h.usage == usage && h.queue && h.notify_port)
+        return &h;
+    }
+  }
+  return hid_service_for(page, usage);
 }
 
 uint64_t now_ns() {
@@ -2917,7 +3163,10 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   // A contact that begins at the rim of the sensor is a finger coming in over the edge
   // of the glass; the sensor says so, and edge swipes (Home, Control Center, back) are
   // only recognized for touches that began that way. 2 mm of the panel count as the rim.
-  const float kRimX = 2.0f / 25.4f * kPanelPpi / kPanelWidth, kRimY = 2.0f / 25.4f * kPanelPpi / kPanelHeight;
+  uint32_t rim_w = 0, rim_h = 0, rim_ppi = 0;
+  active_panel_geometry(&rim_w, &rim_h, &rim_ppi);
+  const float kRimX = rim_w ? (2.0f / 25.4f * rim_ppi / rim_w) : 0.f;
+  const float kRimY = rim_h ? (2.0f / 25.4f * rim_ppi / rim_h) : 0.f;
   // The sensor keeps saying so for every report of that contact, to its lift: UIKit's edge pan
   // recognizers read the flag from each sample, and one that needs some travel before it
   // begins (the Home gesture from the bottom edge) fails on moves without it.
@@ -3683,8 +3932,8 @@ void apply_hardware_keyboard_locked(bool attached) {
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kStylus) {
-    HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
-    if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
+    HidService* s = hid_service_for_active_display(kUsagePageDigitizer, kUsageStylus);
+    if (!s) s = hid_service_for_active_display(kUsagePageDigitizer, kUsageTouchScreen);
     if (!s || !s->queue || !s->notify_port) return;
     // Suppress hover-only Pencil reports while direct finger touches are down so iPadOS
     // Pencil Hover palm rejection does not cancel two-finger undo/zoom gestures in GoodNotes.
@@ -3720,12 +3969,12 @@ void input_from_host(const hostlink::Input& in) {
       }
     }
     if ((g_stylus.in_range || g_stylus.touching) && g_stylus.source == in.source) {
-      HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
-      if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
+      HidService* s = hid_service_for_active_display(kUsagePageDigitizer, kUsageStylus);
+      if (!s) s = hid_service_for_active_display(kUsagePageDigitizer, kUsageTouchScreen);
       if (s && s->queue && s->notify_port) stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, 0);
       else g_stylus = {};
     }
-    if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
+    if (HidService* d = hid_service_for_active_display(kUsagePageDigitizer, kUsageTouchScreen)) {
       for (uint32_t i = 0; i < 5; ++i) {
         auto& f = g_fingers[i];
         if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
@@ -3754,7 +4003,7 @@ void input_from_host(const hostlink::Input& in) {
   }
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kTrackpad) {
     HidService* d = in.kind == hostlink::Input::kTouch
-                        ? hid_service_for(kUsagePageDigitizer, kUsageTouchScreen) : nullptr;
+                        ? hid_service_for_active_display(kUsagePageDigitizer, kUsageTouchScreen) : nullptr;
     if (d) {
       if (!d->queue || !d->notify_port || in.a >= 5) return;
       auto& f = g_fingers[in.a];
@@ -3762,7 +4011,7 @@ void input_from_host(const hostlink::Input& in) {
         // Exit hover-only stylus proximity before direct finger contact begins so iPadOS
         // Pencil Hover palm rejection never swallows two-finger undo or pinch gestures.
         if (g_stylus.in_range && !g_stylus.touching) {
-          HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
+          HidService* s = hid_service_for_active_display(kUsagePageDigitizer, kUsageStylus);
           if (!s) s = d;
           if (s->queue && s->notify_port)
             stylus_from_host(*s, 2 /*HOVER_EXIT*/, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, in.time_ns);
@@ -3871,6 +4120,26 @@ void input_from_host(const hostlink::Input& in) {
     }
   } else if (in.kind == hostlink::Input::kFold) {
     const bool folded = in.a != 0;
+    const bool prev_folded = is_duo_folded();
+    if (folded != prev_folded) {
+      if (g_stylus.in_range || g_stylus.touching) {
+        HidService* s = hid_service_for_active_display(kUsagePageDigitizer, kUsageStylus);
+        if (!s) s = hid_service_for_active_display(kUsagePageDigitizer, kUsageTouchScreen);
+        if (s && s->queue && s->notify_port)
+          stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, in.time_ns);
+        else
+          g_stylus = {};
+      }
+      if (HidService* d = hid_service_for_active_display(kUsagePageDigitizer, kUsageTouchScreen)) {
+        if (d->queue && d->notify_port) {
+          for (uint32_t i = 0; i < 5; ++i) {
+            auto& f = g_fingers[i];
+            if (f.down) touch_from_host(*d, i, 3, f.x, f.y, in.time_ns);
+          }
+        }
+      }
+      if (g_panel_state) g_panel_state->duo_folded.store(folded, std::memory_order_release);
+    }
     const double angle = (in.x >= 0.0f && in.x <= 180.0f) ? static_cast<double>(in.x)
                                                           : (folded ? 0.0 : 180.0);
     const uint8_t state = folded ? 1 : 2;  // 1 = Closed, 2 = Open
@@ -5071,31 +5340,40 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
         }
       } else if (cls == "IOMobileFramebufferShim") {
-        // The panel geometry (CLI --panel override or identity::get()). Everything else answers
-        // success with zeros.
+        // Per-pipe panel geometry: disp0 ("primary", 1398x2034@460) vs dispsec ("primary-1",
+        // 1878x2670@430) on iPhone Duo, or CLI --panel / identity::get() on single-display devices.
+        uint32_t fb_w = 0, fb_h = 0, fb_ppi = 227, pipe_idx = 0;
+        fb_panel_for_node(cn.node, &fb_w, &fb_h, &fb_ppi, &pipe_idx);
+        const bool duo = identity::duo();
         if (selector == 8 && scalar_out >= 2) {  // GetDisplaySize
-          oscal[0] = kPanelWidth;
-          oscal[1] = kPanelHeight;
+          oscal[0] = fb_w;
+          oscal[1] = fb_h;
         } else if (selector == 28 && scalar_out >= 1) {  // GetDotPitch
-          oscal[0] = kPanelPpi;
+          oscal[0] = fb_ppi;
         } else if (selector == 29 && inband_out >= 8) {  // GetDisplayArea: inches, {height, width}
-          const uint32_t ppi = kPanelPpi ? kPanelPpi : 227;
-          float area_in[2] = {static_cast<float>(kPanelHeight) / ppi,
-                              static_cast<float>(kPanelWidth) / ppi};
+          float area_in[2] = {static_cast<float>(fb_h) / fb_ppi,
+                              static_cast<float>(fb_w) / fb_ppi};
           memcpy(obytes.data(), area_in, 8);
         } else if (selector == 12 && !scalars.empty()) {  // RequestPowerChange(on)
           const bool on = scalars[0] != 0;
-          g_panel_on->store(on, std::memory_order_release);
-          hostlink::power(on);
-          if (!on) {
+          bool any_on = on;
+          if (g_panel_state) {
+            g_panel_state->pipe_on[pipe_idx & 1u].store(on, std::memory_order_release);
+            any_on = duo ? (g_panel_state->pipe_on[0].load(std::memory_order_acquire) ||
+                            g_panel_state->pipe_on[1].load(std::memory_order_acquire))
+                         : on;
+          }
+          hostlink::power(any_on);
+          if (!any_on) {
             swaps_blank();
-            if (identity::mac()) hostlink::cursor_pos(0, 0, 0, 0, kPanelWidth, kPanelHeight, false);
+            if (identity::mac()) hostlink::cursor_pos(0, 0, 0, 0, fb_w, fb_h, false);
           }
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
-          // The virtual framebuffer drives the sole built-in panel.
           oscal[0] = 1;
         } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState
-          oscal[0] = g_panel_on->load(std::memory_order_acquire);
+          oscal[0] = g_panel_state
+                         ? g_panel_state->pipe_on[pipe_idx & 1u].load(std::memory_order_acquire)
+                         : true;
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;
@@ -5133,6 +5411,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           const bool cursor_only = active_mask == kCursorLayer;
           Swap swap;
           swap.id = ids[0];
+          swap.pipe_idx = pipe_idx;
+          swap.duo_multi = duo;
           for (int l = 1; !cursor_only && l <= 4 && !swap.surface; ++l) {
             if (!ids[l]) continue;
             if (mac && l == 2) continue;
@@ -5141,7 +5421,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               iosurface::Props lay;
               void* base = nullptr;
               if (!iosurface::hold(ids[l], &lay, &base)) continue;
-              const bool full = lay.width >= kPanelWidth / 2 && lay.height >= kPanelHeight / 2;
+              const bool full = lay.width >= fb_w / 2 && lay.height >= fb_h / 2;
               if (!full && !said_before(0xC0500000ull | (static_cast<uint64_t>(l) << 16) | lay.width)) {
                 logf("iokit: SwapEnd skipped overlay layer %d surf=%u (%lux%lu bpr=%lu)",
                      l, ids[l], (unsigned long)lay.width, (unsigned long)lay.height,
@@ -5167,7 +5447,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               if (iosurface::hold(id, &lp, &base)) {
                 layer.held = std::shared_ptr<void>(base, [id](void*) { iosurface::unhold(id); });
                 layer.ycbcr = lp.plane_count != 0 && scaler::knows(lp);
-                layer.full_layer = lp.width >= kPanelWidth / 2 && lp.height >= kPanelHeight / 2;
+                layer.full_layer = lp.width >= fb_w / 2 && lp.height >= fb_h / 2;
                 layer.presentable = valid_picture_layout(lp);
               }
               swap.layers.push_back(layer);
@@ -5307,6 +5587,38 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               if (inband_out < sizeof oq) { out.ret = kIOReturnBadArgument; return true; }
               inband_out = sizeof oq;
               memcpy(obytes.data(), &oq, sizeof oq);
+            }
+          } else if (page && page->num == kUsagePageSensor && usage && usage->num == kUsageHinge &&
+                     !scalars.empty() && scalars[0] == 44) {
+            struct {
+              HidEventHeader h;
+              uint32_t size, type, options;
+              uint8_t depth, reserved[3];
+              double angle_deg;
+              double mechanical_angle_deg;
+              double velocity_deg_per_s;
+              uint8_t state;
+              uint8_t pad[7];
+            } __attribute__((packed)) hq{};
+            const bool folded = is_duo_folded();
+            hq.h.timestamp = commpage::absolute_time();
+            hq.h.sender = g_nodes[cn.node].id;
+            hq.h.event_count = 1;
+            hq.size = sizeof hq - offsetof(decltype(hq), size);
+            hq.type = 44;  // kIOHIDEventTypeHingeAngle
+            hq.angle_deg = folded ? 0.0 : 180.0;
+            hq.mechanical_angle_deg = hq.angle_deg;
+            hq.velocity_deg_per_s = 0.0;
+            hq.state = folded ? 1 : 2;
+            if (ool_addr && ool_out) {
+              if (ool_out < sizeof hq || !vm::range_in_guest(ool_addr, sizeof hq)) { out.ret = kIOReturnBadArgument; return true; }
+              memcpy(reinterpret_cast<void*>(ool_addr), &hq, sizeof hq);
+              ool_written = sizeof hq;
+              inband_out = 0;
+            } else {
+              if (inband_out < sizeof hq) { out.ret = kIOReturnBadArgument; return true; }
+              inband_out = sizeof hq;
+              memcpy(obytes.data(), &hq, sizeof hq);
             }
           } else {
             struct {

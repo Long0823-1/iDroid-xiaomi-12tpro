@@ -1436,7 +1436,23 @@ public final class SettingsActivity extends Activity {
         ui.switchRow(g, getString(R.string.settings_performance),
                 getString(R.string.settings_performance_detail), PerformanceOverlay.enabled(this),
                 (button, checked) -> PerformanceOverlay.setEnabled(this, checked));
-        if (current.ipad()) {
+        if (current.duo()) {
+            boolean folded = Device.duoFolded(this);
+            ui.switchRow(g,
+                    getString(folded ? R.string.running_notification_unfold : R.string.running_notification_fold),
+                    getString(folded ? R.string.running_duo_folded : R.string.running_duo_unfolded),
+                    !folded,
+                    (button, checked) -> {
+                        button.setEnabled(false);
+                        new Thread(() -> {
+                            Kernel.toggleDuoFold(this);
+                            runOnUiThread(() -> {
+                                if (!isFinishing() && !isDestroyed()) render();
+                            });
+                        }, "settings-duo-fold").start();
+                    });
+        }
+        if (current.ipad() || current.duo()) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             boolean borderOn = MainActivity.isScreenBorderEnabled(this);
             ui.switchRow(g, getString(R.string.settings_screen_border),

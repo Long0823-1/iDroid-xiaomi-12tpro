@@ -83,7 +83,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             applyRate(effectiveHz(saver));
         }
     };
-    private final float defaultAspect;
+    private volatile float defaultAspect;
     /**
      * A watch: its panel is small, as a watch's is, with round corners, in a case (WatchCase).
      * It is drawn a whole number of times its own pixels, the most that leaves WATCH_FILL of
@@ -586,6 +586,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         cancelTouches();
         portraitLocked = locked;
         syncRotation();
+    }
+
+    /** Updates fallback aspect ratio, rotation transform, and guest HID orientation on live Duo fold/unfold. */
+    void onDuoFoldChanged(boolean folded) {
+        if (watch || mac) return;
+        cancelTouches();
+        defaultAspect = Device.duoAspect(getContext());
+        laidOutSize = 0;
+        syncRotation();
+        if (!folded) resyncOrientation();
     }
 
     private int updateQuarterTurns(int width, int height) {

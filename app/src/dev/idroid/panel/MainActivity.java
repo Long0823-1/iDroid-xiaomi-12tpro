@@ -378,7 +378,11 @@ public final class MainActivity extends Activity {
             content = withMacControls(panel);
             macControls.reloadPrefs();
             macControls.updateHardwareKeyboard(getResources().getConfiguration());
-        } else if (device.ipad()) content = Build.VERSION.SDK_INT >= 30 ? withPadSafeArea(panel.withZoomButton()) : panel.withZoomButton();
+        } else if (device.ipad()) {
+            content = Build.VERSION.SDK_INT >= 30 ? withPadSafeArea(panel.withZoomButton()) : panel.withZoomButton();
+        } else if (device.duo()) {
+            content = Build.VERSION.SDK_INT >= 30 ? withPadSafeArea(panel) : panel;
+        }
         else content = Build.VERSION.SDK_INT >= 30 ? aboveNavigationBar(panel) : panel;
         root.addView(content, new android.widget.FrameLayout.LayoutParams(
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1023,6 +1027,24 @@ public final class MainActivity extends Activity {
         MainActivity a = visible == null ? null : visible.get();
         if (a == null || a.isFinishing() || a.isDestroyed()) return;
         a.runOnUiThread(a::applyPanelBrightness);
+    }
+
+    /** Applies live posture, orientation-lock, and safe-area updates when iPhone Duo folds or unfolds. */
+    static void onDuoFoldChanged(boolean folded) {
+        MainActivity a = active == null ? null : active.get();
+        if (a == null) a = visible == null ? null : visible.get();
+        if (a == null || a.isFinishing() || a.isDestroyed()) return;
+        final MainActivity target = a;
+        target.runOnUiThread(() -> {
+            if (target.isFinishing() || target.isDestroyed()) return;
+            if (target.orientationLock != null) target.orientationLock.onDuoPostureChanged();
+            target.appliedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+            target.syncRequestedOrientation();
+            if (target.panel != null) target.panel.onDuoFoldChanged(folded);
+            if (target.padSafeAreaRoot != null && Build.VERSION.SDK_INT >= 30) {
+                target.padSafeAreaRoot.requestApplyInsets();
+            }
+        });
     }
 
     @Override

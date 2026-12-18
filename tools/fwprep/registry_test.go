@@ -839,3 +839,117 @@ func TestMigrateBacklightControl(t *testing.T) {
 		t.Errorf("driver ID %v", id)
 	}
 }
+
+func TestDuoDualDisplayRegistry(t *testing.T) {
+	dt := &dtNode{
+		props: []dtProp{
+			{name: "name", value: []byte("device-tree\x00")},
+			{name: "model", value: []byte("iPhone19,4\x00")},
+			{name: "compatible", value: []byte("V68AP\x00iPhone19,4\x00AppleARM\x00")},
+		},
+		children: []*dtNode{
+			{
+				props: []dtProp{{name: "name", value: []byte("arm-io\x00")}},
+				children: []*dtNode{
+					{props: []dtProp{
+						{name: "name", value: []byte("disp0\x00")},
+						{name: "primary", value: u32(0)},
+						{name: "surface-type", value: u32(1)},
+					}},
+					{props: []dtProp{
+						{name: "name", value: []byte("dispsec\x00")},
+						{name: "primary", value: u32(1)},
+						{name: "surface-type", value: u32(2)},
+						{name: "canvas-width", value: u32(2007)},
+						{name: "canvas-height", value: u32(2853)},
+					}},
+					{props: []dtProp{{name: "name", value: []byte("dispext0\x00")}}},
+				},
+			},
+			{
+				props: []dtProp{{name: "name", value: []byte("product\x00")}},
+				children: []*dtNode{
+					{props: []dtProp{
+						{name: "name", value: []byte("display0\x00")},
+						{name: "display-rotation", value: u32(0)},
+					}},
+					{props: []dtProp{
+						{name: "name", value: []byte("display1\x00")},
+						{name: "display-rotation", value: u32(270)},
+					}},
+				},
+			},
+		},
+	}
+	reg := buildRegistry(dt, false)
+	if got := stampFor(dt); got != "duo-2\n" {
+		t.Fatalf("stampFor = %q, want duo-2", got)
+	}
+	var find func(n *regNode, name string) *regNode
+	find = func(n *regNode, name string) *regNode {
+		if n.name == name {
+			return n
+		}
+		for _, c := range n.children {
+			if r := find(c, name); r != nil {
+				return r
+			}
+		}
+		return nil
+	}
+	tree := reg.children[1]
+	if find(tree, "dispext0") != nil {
+		t.Fatal("dispext0 was not dropped")
+	}
+	disp0 := find(tree, "disp0")
+	dispsec := find(tree, "dispsec")
+	if disp0 == nil || len(disp0.children) != 1 || disp0.children[0].class != "IOMobileFramebufferShim" {
+		t.Fatalf("disp0 missing IOMobileFramebufferShim child: %+v", disp0)
+	}
+	if p, _ := disp0.children[0].props.get("primary"); p != vU32(0) {
+		t.Fatalf("disp0 shim primary = %#v, want 0", p)
+	}
+	if cw, _ := disp0.props.get("canvas-width"); !bytes.Equal([]byte(cw.(vData)), u32(1398)) {
+		t.Fatalf("disp0 canvas-width = %#v", cw)
+	}
+	if dispsec == nil || len(dispsec.children) != 1 || dispsec.children[0].class != "IOMobileFramebufferShim" {
+		t.Fatalf("dispsec missing IOMobileFramebufferShim child: %+v", dispsec)
+	}
+	if p, _ := dispsec.children[0].props.get("primary"); p != vU32(1) {
+		t.Fatalf("dispsec shim primary = %#v, want 1", p)
+	}
+	if cw, _ := dispsec.props.get("canvas-width"); !bytes.Equal([]byte(cw.(vData)), u32(1878)) {
+		t.Fatalf("dispsec canvas-width = %#v", cw)
+	}
+	if ch, _ := dispsec.props.get("canvas-height"); !bytes.Equal([]byte(ch.(vData)), u32(2670)) {
+		t.Fatalf("dispsec canvas-height = %#v", ch)
+	}
+	display1 := find(tree, "display1")
+	if rot, _ := display1.props.get("display-rotation"); !bytes.Equal([]byte(rot.(vData)), u32(0)) {
+		t.Fatalf("display1 display-rotation = %#v, want 0", rot)
+	}
+	touchUUIDs := map[value]int{}
+	stylusUUIDs := map[value]int{}
+	hasHinge := false
+	for _, svc := range reg.children[0].children {
+		pg, _ := svc.props.get("PrimaryUsagePage")
+		us, _ := svc.props.get("PrimaryUsage")
+		uuid, _ := svc.props.get("displayUUID")
+		if pg == vNum(0x0D) && us == vNum(0x04) {
+			touchUUIDs[uuid]++
+		} else if pg == vNum(0x0D) && us == vNum(0x20) {
+			stylusUUIDs[uuid]++
+		} else if pg == vNum(0x20) && us == vNum(0x86) {
+			hasHinge = true
+		}
+	}
+	if touchUUIDs[vStr("primary")] != 1 || touchUUIDs[vStr("primary-1")] != 1 {
+		t.Fatalf("unexpected touch displayUUIDs: %+v", touchUUIDs)
+	}
+	if stylusUUIDs[vStr("primary")] != 1 || stylusUUIDs[vStr("primary-1")] != 1 {
+		t.Fatalf("unexpected stylus displayUUIDs: %+v", stylusUUIDs)
+	}
+	if !hasHinge {
+		t.Fatal("missing hinge sensor service")
+	}
+}

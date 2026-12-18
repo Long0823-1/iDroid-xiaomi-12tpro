@@ -1151,6 +1151,12 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels) {
   const std::string_view gp(path);
   if (gp.find(".appex/") != std::string_view::npos) {
     if (is_webkit_helper(gp)) return pct < levels.severe_pct ? 1 : -1;
+    // iPhone Duo renders live Lock/Home wallpapers across cover and inner displays via
+    // MercuryPosterExtension / CollectionsPoster; spare Poster/Wallpaper .appex until severe pressure.
+    if (identity::duo() &&
+        (gp.find("Poster") != std::string_view::npos || gp.find("Wallpaper") != std::string_view::npos)) {
+      return pct < levels.severe_pct ? 1 : -1;
+    }
     if (is_early_shed_appex(path)) return 0;  // on-demand: restarted when asked again
     return pct < levels.interactive_pct ? 0 : -1;
   }

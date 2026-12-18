@@ -842,6 +842,59 @@ var duoCodePatches = []codePatch{
 	// mov w0, #-1 sentinel path instead of aborting SpringBoard on iPhone Duo.
 	{addr: 0x1843E43F8, keepWithGPU: true, sum: "8da6186206955c8cccab76d3460fa50a6e27dfd28a93c384b3ce2785c8b0e30e",
 		words: []uint32{0xD503201F}},
+	// QuartzCore CA::OGL::PathRasterizer::begin: swap rotated surface dimensions when bit 10 of
+	// surface->flags ([x12, #0x13c]) is set so rotated targets keep accurate scanline bounds.
+	{addr: 0x1843D6EE4, keepWithGPU: true, sum: "14e245e661743c11065923fe833a60753c6e23ce17deda190c62c9ca69d1e3a0",
+		words: []uint32{0x7942798C, 0x3650004C, 0x0EA00863, 0x0E21D863, 0x0F03F645, 0x2E23FCA4}},
+	// FrontBoardServices _FBSSnapshot: request standard 8-bit gamut (mov w2, #0) instead of wide
+	// two-plane 'b3a8' surfaces so PosterBoard wallpaper previews and switcher snapshots render.
+	{addr: 0x1A7C6C770, keepWithGPU: true, sum: "1e30ca8f9b771c2ac76d416391fe1abe6face628dbea9e76339411707d7e1252",
+		words: []uint32{0x52800002}},
+	// PhotosFormats +[PFParallaxAssetResource saveImage:toURL:error:]: load UTTypePNG GOT
+	// (0x1E01150B0) instead of UTTypeHEIC (0x1E0114F88) so photo poster proxies save without HEVC.
+	{addr: 0x1B39DD7A8, keepWithGPU: true, sum: "6fc83cffb282eb52cae9fbe22971d17cfbb92131d48c45dd26dde29c819b1119",
+		words: []uint32{0x901639C8, 0xF9405908}},
+	// PosterBoardServices PRSCodableImage: load UTTypePNG GOT (0x1E01150B0) instead of UTTypeHEIC.
+	{addr: 0x1C5546904, keepWithGPU: true, sum: "4669a6f329320bb85742720bbcdbfa39b71c182e644d20f81aab0f069e2096fe",
+		words: []uint32{0xF00D5E68, 0xF9405908}},
+	// SpringBoardHome -[SBHIconModel _setupLibrary]: load SBHIconLibraryPredicateQueryEngine
+	// (GOT 0x1E1839878) instead of SBHIconLibrarySpotlightQueryEngine (0x1E1839898) for App Library.
+	{addr: 0x1C4FA2B9C, keepWithGPU: true, sum: "f5fcaaebc3f34722857e77e98d5347642b02a7563a0199647523134d252ce89e",
+		words: []uint32{0xF00E44A8, 0xF9443D00}},
+	// IconServices ISShouldSkipCacheForIcon (24B91034): allow caching Clock and Calendar base
+	// layered icons so Liquid Glass icon layers render properly on the Home Screen.
+	{addr: duoLayeredIconPC, keepWithGPU: true, sum: "d26aed5391c6a3fb0da6ee2941088623067c44f5e2f7bc1a30a3e4fb778f7f9a",
+		words: duoLayeredIconCache()},
+}
+
+const duoLayeredIconPC = 0x1C1606880
+
+func duoLayeredIconCache() []uint32 {
+	var w []uint32
+	pc := func() uint64 { return duoLayeredIconPC + 4*uint64(len(w)) }
+	emit := func(words ...uint32) { w = append(w, words...) }
+	call := func(a uint64) { emit(branch(pc(), a) | 0x80000000) }
+
+	emit(0xAA1303E0)                                   // x19 holds the icon
+	call(0x1C80FED30)                                  // objc_opt_class
+	emit(adrpAdd(pc(), 8, 0x1EE9D07D0))                // ISLayeredIcon
+	emit(0xEB08001F)                                   // cmp x0, x8
+	emit(0x54000001 | uint32((0x1C16068E0-pc())/4)<<5) // b.ne: use cache
+	emit(0xAA1303E0)
+	emit(adrpAdd(pc(), 1, 0x1F5AEC4A8)) // typeIdentifier
+	call(0x1C8000800)                   // objc_msgSend
+	call(0x1C80FC570)                   // objc_claimAutoreleasedReturnValue
+	emit(0xAA0003F4)                    // x20 is released by the existing tail
+	emit(cbz64(pc(), 20, 0x1C16068E8))  // no type: skip cache
+	emit(adrpAdd(pc(), 2, 0x1E6FB3758)) // com.apple.application-icon.clock.base
+	call(0x1C80047D0)                   // compare:
+	emit(cbz64(pc(), 0, 0x1C16068D4))   // equal: skip the second comparison
+	emit(0xAA1403E0)
+	emit(adrpAdd(pc(), 2, 0x1E867AF68)) // com.apple.application-icon.calendar.base
+	call(0x1C80047D0)
+	emit(0xF100001F, 0x1A9F07F5) // cmp x0, #0; cset w21, ne
+	emit(branch(pc(), 0x1C16068EC))
+	return w
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
@@ -1412,7 +1465,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-11\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: PathRasterizer rotated surface size & disable rotated Metal render targets; 11: Duo CASecureIndicatorLayer fallback & 24B91034 patches
+	phoneCachePatchVersion = "phone-12\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: PathRasterizer rotated surface size & disable rotated Metal render targets; 11: Duo CASecureIndicatorLayer fallback & 24B91034 patches
 )
 
 func refreshCachePatches(root string) error {

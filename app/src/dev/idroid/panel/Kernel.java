@@ -846,25 +846,28 @@ final class Kernel {
     }
 
     /**
-     * Toggles iPhone Duo between its folded cover display (1398x2034) and unfolded inner display
-     * (1878x2670): sends a live hinge event, persists the new posture, updates the ongoing
-     * notification, and restarts the guest display stack into the new panel geometry.
+     * Toggles iPhone Duo live between its folded cover display (1398x2034, "primary") and
+     * unfolded inner display (1878x2670, "primary-1") without rebooting the guest: persists the
+     * new posture, delivers a HingeAngle HID event ('IDFD') to ikernel, refreshes the ongoing
+     * notification, and updates MainActivity's orientation and panel aspect live.
      */
     static void toggleDuoFold(Context c) {
         Context app = c.getApplicationContext();
         if (Device.current(app) != Device.IPHONE_DUO) return;
-        boolean folded = !Device.duoFolded(app);
-        Device.setDuoFolded(app, folded);
-        PanelLink.sendFoldIfConnected(folded);
-        BackgroundService.refresh(app);
-        RunningNotification.show(app);
-        final int msgRes = folded ? R.string.duo_switching_folded : R.string.duo_switching_unfolded;
-        new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
-                android.widget.Toast.makeText(app, msgRes, android.widget.Toast.LENGTH_SHORT).show());
-        restart(app);
-        EndListener l = onEnd;
-        if (l != null) l.onEnd(true);
-        else boot(app);
+        final boolean folded;
+        synchronized (Kernel.class) {
+            folded = !Device.duoFolded(app);
+            Device.setDuoFolded(app, folded);
+        }
+        PanelLink.deliverFold(app, folded);
+        if (!BackgroundService.refresh(app) && ( (process != null && process.isAlive()) || panelAnswers(app) )) {
+            RunningNotification.show(app);
+        }
+        final int msgRes = folded ? R.string.running_duo_folded : R.string.running_duo_unfolded;
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            MainActivity.onDuoFoldChanged(folded);
+            android.widget.Toast.makeText(app, msgRes, android.widget.Toast.LENGTH_SHORT).show();
+        });
     }
 
     /** Whether `value` is a valid non-empty ASCII alphanumeric serial number. */

@@ -48,11 +48,13 @@ public final class BackgroundService extends Service {
     }
 
     /** Updates the foreground notification text and actions (e.g. after toggling iPhone Duo fold). */
-    static void refresh(Context c) {
+    static boolean refresh(Context c) {
         BackgroundService s = running;
-        if (s == null) return;
+        if (s == null) return false;
         NotificationManager nm = s.getSystemService(NotificationManager.class);
-        if (nm != null) nm.notify(NOTIFICATION, s.buildNotification());
+        if (nm == null) return false;
+        nm.notify(NOTIFICATION, s.buildNotification());
+        return true;
     }
 
     private Notification buildNotification() {

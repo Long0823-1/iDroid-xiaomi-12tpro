@@ -630,7 +630,7 @@ class Host {
           rp.result = display_signal(rq.in[0], rq.in[1]);
           break;
         case gpulink::kSwap: {
-          if (rq.scalars_in != 8 || !rq.in[0] || rq.in[0] > UINT32_MAX || rq.in[5] > UINT32_MAX) {
+          if ((rq.scalars_in != 8 && rq.scalars_in != 10) || !rq.in[0] || rq.in[0] > UINT32_MAX || rq.in[5] > UINT32_MAX) {
             rp.result = kIOReturnBadArgument;
             break;
           }
@@ -657,8 +657,10 @@ class Host {
               },
               [&](uint64_t* copied) {
                 if (g_verbose) ready = trace_now_ms();
+                const uint32_t sw = rq.scalars_in >= 10 ? static_cast<uint32_t>(rq.in[8]) : 0u;
+                const uint32_t sh = rq.scalars_in >= 10 ? static_cast<uint32_t>(rq.in[9]) : 0u;
                 const bool ok = present(static_cast<uint32_t>(rq.in[0]), copied, rq.in[1], rq.in[2],
-                                        frame ? &*frame : nullptr) == kIOReturnSuccess;
+                                        frame ? &*frame : nullptr, sw, sh) == kIOReturnSuccess;
                 if (frame) frame->mark(FrameTrace::Returned);
                 return ok;
               },
@@ -684,7 +686,9 @@ class Host {
           }
           rp.scalars_out = 1;
           rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0], rq.scalars_in > 1 ? rq.in[1] : 0,
-                              rq.scalars_in > 2 ? rq.in[2] : 0, frame ? &*frame : nullptr);
+                              rq.scalars_in > 2 ? rq.in[2] : 0, frame ? &*frame : nullptr,
+                              rq.scalars_in > 4 ? static_cast<uint32_t>(rq.in[3]) : 0u,
+                              rq.scalars_in > 4 ? static_cast<uint32_t>(rq.in[4]) : 0u);
           if (frame) {
             frame->mark(FrameTrace::Returned);
             frame->finish(static_cast<uint32_t>(rp.result));
@@ -3578,7 +3582,7 @@ class Host {
   // wait took to time out otherwise (which still reaches ADPF; only drawn frames enter the
   // swap-to-picture statistics).
   int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns,
-                  FrameTrace* frame = nullptr) {
+                  FrameTrace* frame = nullptr, uint32_t width = 0, uint32_t height = 0) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0) {
@@ -3605,6 +3609,10 @@ class Host {
     PresentStage stage(frame);
     stage.locked();
     if (surface == refused_surface_) return kIOReturnUnsupported;
+    if (width > 0 && height > 0 &&
+        (width != display_out_->width() || height != display_out_->height())) {
+      display_out_->resize(width, height);
+    }
     // Before the device has the present: its frame may come to the image reader at once, and
     // while the layer is hidden that drops it.
     display_out_->note_presented();
