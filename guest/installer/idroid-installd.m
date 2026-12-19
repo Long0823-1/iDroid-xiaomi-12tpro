@@ -925,6 +925,78 @@ static void repairDpkgStatusVirtualPackages(void) {
   }
 }
 
+static void repairSileoDpkgTriggers(void) {
+  NSFileManager* fm = NSFileManager.defaultManager;
+  NSString* listPath = @"/private/var/jb/Library/dpkg/info/org.coolstar.sileo.list";
+  if (![fm fileExistsAtPath:listPath]) return;
+
+  NSString* triggersInfoPath = @"/private/var/jb/Library/dpkg/info/org.coolstar.sileo.triggers";
+  NSString* wantTriggers =
+      @"interest-noawait /Library/MobileSubstrate/DynamicLibraries\n"
+       "interest-noawait /var/jb/Library/MobileSubstrate/DynamicLibraries\n";
+  NSString* curTriggers = [NSString stringWithContentsOfFile:triggersInfoPath
+                                                    encoding:NSUTF8StringEncoding
+                                                       error:nil];
+  if (![curTriggers isEqualToString:wantTriggers]) {
+    [wantTriggers writeToFile:triggersInfoPath
+                   atomically:YES
+                     encoding:NSUTF8StringEncoding
+                        error:nil];
+  }
+
+  NSString* postinstPath = @"/private/var/jb/Library/dpkg/info/org.coolstar.sileo.postinst";
+  NSString* wantPostinst =
+      @"#!/var/jb/bin/sh\n"
+       "if [ \"${1:-}\" = \"triggered\" ] && [ -n \"${CYDIA:-}\" ]; then\n"
+       "  set -- $CYDIA\n"
+       "  echo \"finish:restart\" >&\"$1\"\n"
+       "fi\n"
+       "exit 0\n";
+  NSString* curPostinst = [NSString stringWithContentsOfFile:postinstPath
+                                                    encoding:NSUTF8StringEncoding
+                                                       error:nil];
+  if (!curPostinst || [curPostinst hasPrefix:@"#!/bin/sh"] || [curPostinst containsString:@"cydia=($CYDIA)"]) {
+    if ([wantPostinst writeToFile:postinstPath
+                       atomically:YES
+                         encoding:NSUTF8StringEncoding
+                            error:nil]) {
+      chmod(postinstPath.fileSystemRepresentation, 0755);
+    }
+  } else {
+    chmod(postinstPath.fileSystemRepresentation, 0755);
+  }
+
+  NSString* trigDir = @"/private/var/jb/Library/dpkg/triggers";
+  [fm createDirectoryAtPath:trigDir withIntermediateDirectories:YES attributes:nil error:nil];
+  NSString* fileTrigPath = [trigDir stringByAppendingPathComponent:@"File"];
+  NSString* curFileTrig = [NSString stringWithContentsOfFile:fileTrigPath
+                                                    encoding:NSUTF8StringEncoding
+                                                       error:nil];
+  NSMutableString* nextFileTrig = curFileTrig ? [curFileTrig mutableCopy] : [NSMutableString string];
+  static NSString* const kEntries[] = {
+      @"/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait",
+      @"/var/jb/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait",
+  };
+  BOOL changed = NO;
+  for (size_t i = 0; i < sizeof(kEntries) / sizeof(kEntries[0]); ++i) {
+    NSString* line = [kEntries[i] stringByAppendingString:@"\n"];
+    if (![nextFileTrig hasPrefix:line] &&
+        ![nextFileTrig containsString:[@"\n" stringByAppendingString:line]]) {
+      if (nextFileTrig.length > 0 && ![nextFileTrig hasSuffix:@"\n"]) {
+        [nextFileTrig appendString:@"\n"];
+      }
+      [nextFileTrig appendString:line];
+      changed = YES;
+    }
+  }
+  if (changed) {
+    [nextFileTrig writeToFile:fileTrigPath
+                   atomically:YES
+                     encoding:NSUTF8StringEncoding
+                        error:nil];
+  }
+}
+
 static void prepBootstrapOnce(void) {
   static dispatch_once_t once;
   dispatch_once(&once, ^{
@@ -954,6 +1026,7 @@ static void prepBootstrapOnce(void) {
       }
 
       repairDpkgStatusVirtualPackages();
+      repairSileoDpkgTriggers();
       ensureManagedHelpers();
     }
   });

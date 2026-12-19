@@ -140,6 +140,8 @@ public final class TouchpadGesturesTest {
                 "first pinch event is PHASE_BEGAN");
         checkNear(sink.events.get(0).b, 1.25f, 1e-4f, "PHASE_BEGAN carries direction-revealing cumulativeScale");
         check(sink.events.get(1).phase == TouchpadGestures.PHASE_CHANGED, "second event is PHASE_CHANGED");
+        check(sink.events.get(1).nanos > sink.events.get(0).nanos,
+                "initial PHASE_CHANGED timestamp offset after PHASE_BEGAN");
         checkNear(sink.events.get(1).a, 0.25f, 1e-4f, "400 -> 500 incremental delta +0.25");
         checkNear(sink.events.get(1).b, 1.25f, 1e-4f, "400 -> 500 cumulative scale 1.25");
 
@@ -167,6 +169,7 @@ public final class TouchpadGesturesTest {
         check(pair[0] >= 0.025f && pair[1] >= 0.025f && pair[2] <= 0.975f && pair[3] <= 0.975f,
                 "synthetic pinch fingers stay clear of bezel edge-swipe rim");
         float span1 = (float) Math.hypot((pair[2] - pair[0]) * 1366f, (pair[3] - pair[1]) * 1024f);
+        check(span1 >= 150f, "zoom-out initial separation large enough for UIPinchGestureRecognizer");
         TouchpadGestures.computePinchFingerPair(0.7863f, 0.6257f, 3005f, 2253f, 0.5f, true, pair);
         float spanHalf = (float) Math.hypot((pair[2] - pair[0]) * 1366f, (pair[3] - pair[1]) * 1024f);
         checkNear(spanHalf / span1, 0.5f, 1e-3f, "isotropic pt span scales 1:1 with cumulativeScale");

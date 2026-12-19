@@ -145,6 +145,15 @@ func migrateRegistry(dir string) error {
 				}
 				services[i] = nodeValue(batteryService(&ids{uint64(id)}))
 				battery = true
+			} else if name == vStr("pointer") {
+				if props, pi := node.get("props"); pi >= 0 {
+					if d, ok := props.(vDict); ok {
+						d.set("PointerResolution", vNum(400<<16))
+						d.set("HIDPointerResolution", vNum(400<<16))
+						d.set("HIDScrollResolution", vNum(400<<16))
+						node[pi].v = d
+					}
+				}
 			}
 		}
 		if !battery {
@@ -157,6 +166,8 @@ func migrateRegistry(dir string) error {
 			services = append(services, nodeValue(hidService(next, "pointer", "iDroid Mouse", 0x01, 0x02, vDict{
 				{"Built-In", vBool(false)}, {"Transport", vStr("USB")},
 				{"PointerResolution", vNum(400 << 16)},
+				{"HIDPointerResolution", vNum(400 << 16)},
+				{"HIDScrollResolution", vNum(400 << 16)},
 			})))
 		}
 		for _, n := range append(motionServices(&ids{}), ringerService(&ids{})) {

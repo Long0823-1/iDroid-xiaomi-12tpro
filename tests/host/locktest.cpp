@@ -556,21 +556,21 @@ int main() {
       failures++;
     }
   }
-  // ZRAM-aware early-shed .appex eligibility (interactive extensions spared above 12%):
+  // ZRAM-aware early-shed .appex eligibility (interactive & live Poster/Wallpaper extensions spared):
   if (!proc::is_early_shed_appex("/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget") ||
-      !proc::is_early_shed_appex("/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster") ||
-      !proc::is_early_shed_appex("/System/Library/PrivateFrameworks/Wallpaper.framework/PlugIns/WallpaperExtension.appex/WallpaperExtension") ||
       !proc::is_early_shed_appex("/Applications/Clock.app/PlugIns/ClockComplication.appex/ClockComplication")) {
-    printf("is_early_shed_appex(widget/poster/wallpaper/complication): FAILED (expected true)\n");
+    printf("is_early_shed_appex(widget/complication): FAILED (expected true)\n");
     failures++;
   }
   if (proc::is_early_shed_appex(nullptr) ||
       proc::is_early_shed_appex("") ||
+      proc::is_early_shed_appex("/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster") ||
+      proc::is_early_shed_appex("/System/Library/PrivateFrameworks/Wallpaper.framework/PlugIns/WallpaperExtension.appex/WallpaperExtension") ||
       proc::is_early_shed_appex("/Applications/iDroidAssistant.app/PlugIns/Share.appex/Share") ||
       proc::is_early_shed_appex("/Applications/iDroidAssistant.app/PlugIns/Folder.appex/Folder") ||
       proc::is_early_shed_appex("/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.WebContent.appex/com.apple.WebKit.WebContent") ||
       proc::is_early_shed_appex("/Applications/MobileSafari.app/MobileSafari")) {
-    printf("is_early_shed_appex(interactive/webkit/app): FAILED (expected false)\n");
+    printf("is_early_shed_appex(poster/wallpaper/interactive/webkit/app): FAILED (expected false)\n");
     failures++;
   }
   // ZRAM-aware tier-0 .appex shedding policy:
@@ -641,9 +641,14 @@ int main() {
         failures++;
       }
     }
-    // A 16 GB host still keeps WebKit until 6%.
-    if (proc::shed_tier(webkit, 8, big) != -1 || proc::shed_tier(webkit, 5, big) != 1) {
-      printf("shed_tier(16 GB, WebKit at 8%% and 5%%): FAILED\n");
+    // A 16 GB host still keeps WebKit and live Poster/Wallpaper .appex extensions until 6%.
+    const char* poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster";
+    const char* wallpaper = "/System/Library/PrivateFrameworks/Wallpaper.framework/PlugIns/WallpaperExtension.appex/WallpaperExtension";
+    if (proc::shed_tier(webkit, 8, big) != -1 || proc::shed_tier(webkit, 5, big) != 1 ||
+        proc::shed_tier(poster, 15, big) != -1 || proc::shed_tier(poster, 8, big) != -1 ||
+        proc::shed_tier(poster, 5, big) != 1 ||
+        proc::shed_tier(wallpaper, 11, small) != -1 || proc::shed_tier(wallpaper, 8, small) != 1) {
+      printf("shed_tier(WebKit/Poster/Wallpaper severe threshold): FAILED\n");
       failures++;
     }
   }
@@ -668,6 +673,30 @@ int main() {
   if (proc::should_shed_tier0(16000000, 5600000, 16000000, 8000000, 48)) {
     printf("should_shed_tier0(35%% avail): FAILED (expected false)\n");
     failures++;
+  }
+  // Byte-backed runtime memorystatus & jetsam gating on 16 GB Android tablets:
+  {
+    // 1.85 GB free of 15.8 GB (11%) with 8 Home Screen widgets: Normal level (>= 25), no shed.
+    const proc::ShedAction steady = proc::plan_runtime_shed(15811252, 1850000, 16777212, 8000000, 8);
+    if (steady.shed || steady.reported_level < 25 || steady.effective_pct < 12) {
+      printf("plan_runtime_shed(16 GB, 1.85 GB avail, 8 appex): FAILED (shed=%d lvl=%d eff=%ld)\n",
+             steady.shed ? 1 : 0, steady.reported_level, steady.effective_pct);
+      failures++;
+    }
+    // 1.85 GB free with 33 piled-up widgets: trims excess widgets at Warning (20), keeps interactive >= 12.
+    const proc::ShedAction excess = proc::plan_runtime_shed(15811252, 1850000, 16777212, 8000000, 33);
+    if (!excess.shed || excess.reported_level != 20 || excess.effective_pct < 12) {
+      printf("plan_runtime_shed(16 GB, 1.85 GB avail, 33 appex): FAILED (shed=%d lvl=%d eff=%ld)\n",
+             excess.shed ? 1 : 0, excess.reported_level, excess.effective_pct);
+      failures++;
+    }
+    // Genuinely low RAM (< 900 MB free): enters full pressure shedding.
+    const proc::ShedAction tight = proc::plan_runtime_shed(15811252, 850000, 16777212, 2000000, 4);
+    if (!tight.shed || tight.reported_level >= 12 || tight.effective_pct >= 6) {
+      printf("plan_runtime_shed(16 GB, 850 MB avail): FAILED (shed=%d lvl=%d eff=%ld)\n",
+             tight.shed ? 1 : 0, tight.reported_level, tight.effective_pct);
+      failures++;
+    }
   }
 
   // 6. Two SpringBoard startup crashes with tweaks enter Safe Mode and write safe-mode.txt;

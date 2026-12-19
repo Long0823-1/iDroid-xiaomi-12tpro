@@ -506,3 +506,56 @@ func TestClearSetAsideUndeletable(t *testing.T) {
 		t.Errorf("the one after it is still there: %v", err)
 	}
 }
+
+func TestMigrateDuoLaunchServicesCache(t *testing.T) {
+	// Non-Duo root: untouched.
+	nonDuo := t.TempDir()
+	nonDuoCache := filepath.Join(nonDuo, "private/var/mobile/Library/Caches/com.apple.LaunchServices-1.csstore")
+	if err := os.MkdirAll(filepath.Dir(nonDuoCache), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nonDuoCache, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	migrateDuoLaunchServicesCache(nonDuo)
+	if _, err := os.Stat(nonDuoCache); err != nil {
+		t.Fatalf("non-Duo LaunchServices cache should not be removed: %v", err)
+	}
+
+	// Duo root (dyld_shared_cache_arm64e_x1): purged on first boot, preserved on second boot.
+	duo := t.TempDir()
+	dsc := filepath.Join(duo, "private/preboot/Cryptexes/OS", iosCacheDir, "dyld_shared_cache_arm64e_x1")
+	if err := os.MkdirAll(filepath.Dir(dsc), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dsc, []byte("dsc"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	caches := []string{
+		filepath.Join(duo, "private/var/mobile/Library/Caches/com.apple.LaunchServices-1.csstore"),
+		filepath.Join(duo, "private/var/mobile/Containers/Data/InternalDaemon/UUID/Library/Caches/com.apple.LaunchServices-1.csstore"),
+		filepath.Join(duo, "private/var/containers/Data/System/UUID/Library/Caches/com.apple.LaunchServices-1.csstore"),
+	}
+	for _, c := range caches {
+		if err := os.MkdirAll(filepath.Dir(c), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(c, []byte("stale"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	migrateDuoLaunchServicesCache(duo)
+	for _, c := range caches {
+		if _, err := os.Stat(c); !os.IsNotExist(err) {
+			t.Fatalf("stale Duo LaunchServices cache %s was not cleared: %v", c, err)
+		}
+	}
+	// Second run must keep freshly rebuilt .csstore files intact.
+	if err := os.WriteFile(caches[0], []byte("fresh"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	migrateDuoLaunchServicesCache(duo)
+	if _, err := os.Stat(caches[0]); err != nil {
+		t.Fatalf("fresh Duo LaunchServices cache should survive second run: %v", err)
+	}
+}

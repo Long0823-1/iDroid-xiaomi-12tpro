@@ -54,8 +54,8 @@ final class TouchpadGestures {
     // Kept compact (0.022 zoom-in / 0.042 zoom-out) so both synthetic contacts land inside
     // Stage Manager windows (such as GoodNotes) around the hovered pointer position while
     // staying strictly inside the 2 mm edge-swipe rim [0.025, 0.975].
-    static final float PINCH_BASE_RADIUS_IN = 0.022f;
-    static final float PINCH_BASE_RADIUS_OUT = 0.042f;
+    static final float PINCH_BASE_RADIUS_IN = 0.055f;
+    static final float PINCH_BASE_RADIUS_OUT = 0.082f;
     private static final float PINCH_SAFE_EDGE = 0.025f;
     private static final float INV_SQRT2 = 0.70710678f;
 
@@ -333,7 +333,7 @@ final class TouchpadGestures {
             pinchCumulativeScale = cumulative;
             if (sink != null) {
                 sink.onPinch(nanos, PHASE_BEGAN, 0f, cumulative);
-                sink.onPinch(nanos, PHASE_CHANGED, delta, cumulative);
+                sink.onPinch(nanos + 4_000_000L, PHASE_CHANGED, delta, cumulative);
             }
             return;
         }

@@ -52,18 +52,15 @@ final class Locales {
             cmd.add("-languages");
             cmd.add(langs.toString());
         }
-        {  // a keyboard for each of Android's languages
-            StringBuilder kbs = new StringBuilder();
+        {  // a keyboard for each of Android's languages (including CJK input modes)
+            java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
             for (int i = 0; i < all.size(); i++) {
-                Locale k = all.get(i);
-                String lang = iosLang(k), region = k.getCountry();
-                if (!lang.matches("[a-z]{2,3}") || !region.matches("[A-Z]{2}") || !SIMPLE_KEYBOARDS.contains(lang)) continue;
-                if (kbs.length() > 0) kbs.append(',');
-                kbs.append(lang).append('_').append(region);
+                String kb = defaultKeyboardForLocale(all.get(i));
+                if (kb != null) seen.add(kb);
             }
-            if (kbs.length() > 0) {
+            if (!seen.isEmpty()) {
                 cmd.add("-keyboards");
-                cmd.add(kbs.toString());
+                cmd.add(String.join(",", seen));
             }
         }
         cmd.add("-hour24");
@@ -168,6 +165,27 @@ final class Locales {
     private static final java.util.Set<String> SIMPLE_KEYBOARDS = new java.util.HashSet<>(java.util.Arrays.asList(
             "en", "de", "fr", "es", "it", "pt", "nl", "sv", "da", "nb", "fi", "pl", "cs", "sk", "hu", "ro",
             "tr", "ru", "uk", "el", "hr", "ca", "id", "ms", "vi"));
+
+    static String defaultKeyboardForLocale(Locale k) {
+        if (k == null) return null;
+        String lang = iosLang(k), region = k.getCountry();
+        if ("ja".equals(lang)) {
+            return "ja_JP-Romaji@sw=QWERTY-Japanese;hw=Automatic";
+        }
+        if ("ko".equals(lang)) {
+            return "ko_KR@sw=Korean;hw=Automatic";
+        }
+        if ("zh".equals(lang)) {
+            boolean hant = "Hant".equalsIgnoreCase(k.getScript())
+                    || "TW".equals(region) || "HK".equals(region) || "MO".equals(region);
+            return hant ? "zh_Hant-Zhuyin@sw=Zhuyin;hw=Automatic"
+                        : "zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=Automatic";
+        }
+        if (lang.matches("[a-z]{2,3}") && region.matches("[A-Z]{2}") && SIMPLE_KEYBOARDS.contains(lang)) {
+            return lang + "_" + region;
+        }
+        return null;
+    }
 
     /** ISO 639 code for iOS: older Android/JDK runtimes return legacy "in" for Indonesian. */
     private static String iosLang(Locale l) {

@@ -1088,8 +1088,8 @@ int apply(int kq, const Kev& c) {
     // XNU (KN_DEFERDELETE): a dispatch knote that is disabled has an event out with its
     // owner; the delete is deferred until the owner acknowledges it (EV_DELETE|EV_ENABLE).
     constexpr uint16_t kDispatch2 = EV_DISPATCH | EV_UDATA_SPECIFIC;
-    if ((c.flags & kDispatch2) == kDispatch2 && !(c.flags & EV_ENABLE) && !g_knotes[i].enabled &&
-        c.filter != EVFILT_WORKLOOP) {
+    if ((c.flags & kDispatch2) == kDispatch2 && !(c.flags & EV_ENABLE) &&
+        (!g_knotes[i].enabled || g_knotes[i].defer_delete) && c.filter != EVFILT_WORKLOOP) {
       g_knotes[i].defer_delete = true;
       return d::EINPROGRESS_;
     }
@@ -1195,6 +1195,23 @@ int apply(int kq, const Kev& c) {
   }
   // Modify an existing knote.
   Knote& k = g_knotes[i];
+  if (k.defer_delete) {
+    // XNU (KN_DEFERDELETE): an earlier EV_DELETE on a disabled EV_DISPATCH2 knote returned
+    // EINPROGRESS while its event was out with the owner. When the owner re-enables the
+    // knote (even via EV_ENABLE or EV_ADD|EV_ENABLE without EV_DELETE), arm it to emit the
+    // synthetic EV_DELETE|EV_ONESHOT acknowledgement on collection instead of re-watching.
+    if ((c.flags & EV_ENABLE) && !(c.flags & EV_DISABLE)) {
+      if (k.edge_fd >= 0) unwatch_edge(k);
+      if (k.in_epoll) {
+        k.in_epoll = false;
+        update_epoll(static_cast<int>(k.kev.ident));
+      }
+      k.enabled = true;
+      k.active = true;
+      activate(i);
+    }
+    return 0;
+  }
   // XNU samples readiness again on an explicit enable or re-add, even
   // after EV_CLEAR consumed the last edge. Re-poll only this filter's
   // duplicate and retire any event already in flight under the old token.
@@ -1318,6 +1335,16 @@ int send_space(int fd) {
 // Called with g_lock held; may drop it to receive a message.
 bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool stack_data) {
   Knote& k = g_knotes[i];
+  if (k.defer_delete) {
+    *out = k.kev;
+    out->flags = static_cast<uint16_t>(
+        (k.kev.flags & (EV_EOF | EV_CLEAR | EV_DISPATCH | EV_UDATA_SPECIFIC)) |
+        EV_DELETE | EV_ONESHOT);
+    out->fflags = 0;
+    out->data = 0;
+    drop(i);
+    return true;
+  }
   *out = k.kev;
   out->flags = static_cast<uint16_t>(k.kev.flags & (EV_EOF | EV_ONESHOT | EV_CLEAR | EV_DISPATCH | EV_UDATA_SPECIFIC));
   out->data = 0;
@@ -1886,6 +1913,7 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
                      uint64_t data_buf, uint64_t data_size, uint64_t* data_left, bool returning,
                      uint32_t thread) {
   KevHold h;
+  start_threads();
   int kq = find_workloop(id, true);
   // One servicer at a time: another thread finds nothing to do. Its request is spent
   // (the servicer rescans for work when it finishes), or later activations would see
@@ -2133,6 +2161,12 @@ int fd_closed(int fd) {
         k.in_epoll = false;
         update_epoll(fd);
       }
+    } else if (k.defer_delete) {
+      if (k.edge_fd >= 0) unwatch_edge(k);
+      if (k.in_epoll) {
+        k.in_epoll = false;
+        update_epoll(fd);
+      }
     } else {
       drop(i);
     }
@@ -2296,6 +2330,7 @@ trap::Sys workloop_ctl(const uint64_t* a) {
   uint64_t id;
   memcpy(&id, reinterpret_cast<void*>(a[2] + 8), 8);
   KevHold h;
+  start_threads();
   switch (a[0]) {
     case 1:
       if (find_workloop(id, false) >= 0) return trap::Sys::fail(d::EEXIST_);
@@ -2321,6 +2356,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
     // kevent_id(id, changelist, nchanges, eventlist, nevents, data_out, data_available, flags)
     int out = 0, first_err = 0;
     KevHold h;
+    start_threads();
     int wkq = find_workloop(a[0], true);
     if (wkq < 0) return trap::Sys::fail(d::ENOMEM_);
     for (int i = 0; i < nchanges; ++i) {
@@ -2341,6 +2377,10 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
         }
       }
     }
+    // Do NOT collect ready events here: libdispatch calls kevent_id with nevents > 0 and
+    // data_out == NULL (even without KEVENT_FLAG_ERROR_EVENTS) to register/re-enable XPC
+    // EVFILT_MACHPORT (MACH_RCV_MSG) knotes while a servicer is active; workloop events and
+    // KN_DEFERDELETE acknowledgements are delivered exclusively via workloop_collect.
     if (first_err && !out) {
       ILOG(kMissing, "kevent_id %#llx flags %#x: errno %d", (unsigned long long)a[0], flags, first_err);
       return trap::Sys::fail(first_err);
@@ -2496,6 +2536,7 @@ static bool workq_pending_locked(bool manager) {
 int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_buf,
                   uint64_t data_size, uint64_t* data_left, bool manager, bool* pending) {
   KevHold h;
+  start_threads();
   int kq = workq_kq();
   for (int i = 0; i < nchanges; ++i) {
     Kev ch = load(changes + static_cast<uint64_t>(i) * 72, 374);
@@ -2516,6 +2557,7 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
 
 void workq_apply(uint64_t changes, int nchanges) {
   KevHold h;
+  start_threads();
   int kq = workq_kq();
   for (int i = 0; i < nchanges; ++i) {
     Kev ch = load(changes + static_cast<uint64_t>(i) * 72, 374);

@@ -882,8 +882,8 @@ func TestDuoDualDisplayRegistry(t *testing.T) {
 		},
 	}
 	reg := buildRegistry(dt, false)
-	if got := stampFor(dt); got != "duo-2\n" {
-		t.Fatalf("stampFor = %q, want duo-2", got)
+	if got := stampFor(dt); got != duoRegistryVersion {
+		t.Fatalf("stampFor = %q, want %q", got, duoRegistryVersion)
 	}
 	var find func(n *regNode, name string) *regNode
 	find = func(n *regNode, name string) *regNode {
@@ -909,6 +909,11 @@ func TestDuoDualDisplayRegistry(t *testing.T) {
 	if p, _ := disp0.children[0].props.get("primary"); p != vU32(0) {
 		t.Fatalf("disp0 shim primary = %#v, want 0", p)
 	}
+	const wantCoverUUID = "1C896A2B-F0D7-405C-8D0F-66E4B80AD044"
+	const wantInnerUUID = "BF0DC480-5EE2-4EC1-B02B-C75E94759832"
+	if u, _ := disp0.children[0].props.get("IOMFBUUID"); u != vStr(wantCoverUUID) {
+		t.Fatalf("disp0 shim IOMFBUUID = %#v, want %q", u, wantCoverUUID)
+	}
 	if cw, _ := disp0.props.get("canvas-width"); !bytes.Equal([]byte(cw.(vData)), u32(1398)) {
 		t.Fatalf("disp0 canvas-width = %#v", cw)
 	}
@@ -917,6 +922,9 @@ func TestDuoDualDisplayRegistry(t *testing.T) {
 	}
 	if p, _ := dispsec.children[0].props.get("primary"); p != vU32(1) {
 		t.Fatalf("dispsec shim primary = %#v, want 1", p)
+	}
+	if u, _ := dispsec.children[0].props.get("IOMFBUUID"); u != vStr(wantInnerUUID) {
+		t.Fatalf("dispsec shim IOMFBUUID = %#v, want %q", u, wantInnerUUID)
 	}
 	if cw, _ := dispsec.props.get("canvas-width"); !bytes.Equal([]byte(cw.(vData)), u32(1878)) {
 		t.Fatalf("dispsec canvas-width = %#v", cw)
@@ -931,6 +939,7 @@ func TestDuoDualDisplayRegistry(t *testing.T) {
 	touchUUIDs := map[value]int{}
 	stylusUUIDs := map[value]int{}
 	hasHinge := false
+	hasHighResScroll := false
 	for _, svc := range reg.children[0].children {
 		pg, _ := svc.props.get("PrimaryUsagePage")
 		us, _ := svc.props.get("PrimaryUsage")
@@ -939,17 +948,24 @@ func TestDuoDualDisplayRegistry(t *testing.T) {
 			touchUUIDs[uuid]++
 		} else if pg == vNum(0x0D) && us == vNum(0x20) {
 			stylusUUIDs[uuid]++
-		} else if pg == vNum(0x20) && us == vNum(0x86) {
+		} else if pg == vNum(0x20) && us == vNum(0xE4) {
 			hasHinge = true
+		} else if pg == vNum(0x01) && us == vNum(0x02) {
+			sr, _ := svc.props.get("HIDScrollResolution")
+			pr, _ := svc.props.get("HIDPointerResolution")
+			hasHighResScroll = (sr == vNum(400<<16) && pr == vNum(400<<16))
 		}
 	}
-	if touchUUIDs[vStr("primary")] != 1 || touchUUIDs[vStr("primary-1")] != 1 {
+	if touchUUIDs[vStr(wantCoverUUID)] != 1 || touchUUIDs[vStr(wantInnerUUID)] != 1 {
 		t.Fatalf("unexpected touch displayUUIDs: %+v", touchUUIDs)
 	}
-	if stylusUUIDs[vStr("primary")] != 1 || stylusUUIDs[vStr("primary-1")] != 1 {
+	if stylusUUIDs[vStr(wantCoverUUID)] != 1 || stylusUUIDs[vStr(wantInnerUUID)] != 1 {
 		t.Fatalf("unexpected stylus displayUUIDs: %+v", stylusUUIDs)
 	}
 	if !hasHinge {
 		t.Fatal("missing hinge sensor service")
+	}
+	if !hasHighResScroll {
+		t.Fatal("pointer service missing HIDScrollResolution / HIDPointerResolution")
 	}
 }

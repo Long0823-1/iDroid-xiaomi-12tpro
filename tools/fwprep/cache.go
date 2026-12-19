@@ -53,6 +53,7 @@ type codePatch struct {
 	always      bool   // apply privately on iOS with or without a GPU (alwaysFile), with cpuSubcache
 	phone       bool   // only on the known phone cache, plus the known pad if alsoPad
 	alsoPad     bool   // the same target verified in padCacheUUID
+	pad         bool   // only on the known pad cache (padCacheUUID)
 	keepWithGPU bool   // do not record original words in idroid-restore (needed on GPU too)
 	addr        uint64
 	expect      []uint32
@@ -272,6 +273,16 @@ var codePatches = []codePatch{
 	// lazily when Camera opens.
 	{addr: 0x1B0929CE8, phone: true, sum: "0c5825e6a2d28ff5a0950f788d54e955d6352bf5541c68fdc7a337a6100639c0",
 		words: []uint32{0xD503201F}},
+	// UIKitCore (24B156 iPad): +[UIKeyboardVisualModeManager windowingSoftwareKeyboardAllowed]
+	// gates the software-keyboard toggle button in Windowed Apps (Chamois) on the disabled
+	// UIKit/ChamoisSWKeyboard feature flag, and -[UIKeyboardVisualModeManager useVisualModeWindowed]
+	// hides the compact floating input-switcher / software-keyboard pill (UISystemInputAssistantViewController)
+	// whenever an external hardware keyboard is attached in Windowed Apps mode. Allow the software
+	// keyboard toggle (mov w0, #1; ret) and keep standard floating-bar visual mode (mov w0, #0; ret).
+	{addr: 0x1854E84B8, pad: true, sum: "941f06e86f5a725ece40fe3177f6ff29b20b3dfb09bfc87bbe13836d882241ad",
+		words: []uint32{0x52800020, 0xD65F03C0}},
+	{addr: 0x184B1AC88, pad: true, sum: "9fdfc341010f45bc45c782f0fa83155c3e4fb94f8ededa30cb00cc1f51cc12c8",
+		words: []uint32{0x52800000, 0xD65F03C0}},
 }
 
 const posterPC = 0x222D56470
@@ -865,6 +876,32 @@ var duoCodePatches = []codePatch{
 	// layered icons so Liquid Glass icon layers render properly on the Home Screen.
 	{addr: duoLayeredIconPC, keepWithGPU: true, sum: "d26aed5391c6a3fb0da6ee2941088623067c44f5e2f7bc1a30a3e4fb778f7f9a",
 		words: duoLayeredIconCache()},
+	// PhotosFormats PFFigEncodeCVPixelBufferToData and ...ToURL (24B91034): use 'jpeg' codec
+	// constant (0x1E5B02AE0) instead of 'hvc1' (0x1E5B02B40) so wallpaper layer stacks write cleanly.
+	{addr: 0x1B39E6ABC, keepWithGPU: true, sum: "a7184917c53d103cdf38faf22716f0f0944202a66be21a394dfcb7fb1a3dab1c",
+		words: []uint32{0x912B8108}},
+	{addr: 0x1B39E6C9C, keepWithGPU: true, sum: "a7184917c53d103cdf38faf22716f0f0944202a66be21a394dfcb7fb1a3dab1c",
+		words: []uint32{0x912B8108}},
+	// ChronoServices IconStore (24B91034): take the PNG path instead of HEVC (-12782) for widget icons.
+	{addr: 0x18BDE17B4, keepWithGPU: true, sum: "d1a5cc7e480a36b8cbe8aae133160352e307c061d8a9e73caf90e2a641b1c171",
+		words: []uint32{branch(0x18BDE17B4, 0x18BDE1800)}},
+	{addr: 0x18BE3E0B4, keepWithGPU: true, sum: "149d00acb1a8ab810e3dc36ee798d2d806179a6107fb48c3524cada2f352decd",
+		words: []uint32{branch(0x18BE3E0B4, 0x18BE3E108)}},
+	{addr: 0x18BE3E200, keepWithGPU: true, sum: "97c0d78bcb6a21560a8c215f4d5397de4070aac14e85db8ab89fca63827d9c46",
+		words: []uint32{branch(0x18BE3E200, 0x18BE3E25C)}},
+	{addr: 0x18BEBCD40, keepWithGPU: true, sum: "081d2d7226185a2c2cae462a82d5197c19ab6977f7db695a0c81d46897c05a09",
+		words: []uint32{branch(0x18BEBCD40, 0x18BEBCD7C)}},
+	// SpringBoard SBCreateSnapshotBelowWindowWithOptions (24B91034): return nil instead of
+	// raising in NSDictionary when window.screen.displayConfiguration.name is nil.
+	{addr: 0x2255E5570, keepWithGPU: true, sum: "21d0c19918601b4c0674cb867c9639603b7ef3910c0cbf4c7617edcbc461b637",
+		words: []uint32{0xA925ABA8, 0xA928DBA9, 0x90215AEB, 0xF940956C,
+			0xF940D56D, 0xF940018C, 0xF94001AD, 0xA926B7AC}},
+	{addr: 0x2255E55B0, keepWithGPU: true, sum: "2c279bccdeb6645fd98b0d0cf668d39e32f60a41b77fa321e4bff7a0d6141aff",
+		words: []uint32{0xB5000099, branch(0x2255E55B4, 0x2281331A0) | 0x80000000,
+			0xAA1F03F7, branch(0x2255E55BC, 0x2255E5680)}},
+	// CMCapture (24B91034): skip FigCapturePreloadShaders ISP compute-pipeline prewarm at boot.
+	{addr: 0x1B074E658, keepWithGPU: true, sum: "0c5825e6a2d28ff5a0950f788d54e955d6352bf5541c68fdc7a337a6100639c0",
+		words: []uint32{0xD503201F}},
 }
 
 const duoLayeredIconPC = 0x1C1606880
@@ -928,7 +965,7 @@ func mainCacheFile(dir string) string {
 func selectCodePatches(dir string) {
 	activePatches = nil // those for the iPhone's cache alone only once it is known to be that
 	for _, p := range codePatches {
-		if !p.phone {
+		if !p.phone && !p.pad {
 			activePatches = append(activePatches, p)
 		}
 	}
@@ -946,10 +983,14 @@ func selectCodePatches(dir string) {
 	}
 	id := fmt.Sprintf("%x", uuid)
 	if id == phoneCacheUUID {
-		activePatches = codePatches
+		for _, p := range codePatches {
+			if p.phone {
+				activePatches = append(activePatches, p)
+			}
+		}
 	} else if id == padCacheUUID {
 		for _, p := range codePatches {
-			if p.phone && p.alsoPad {
+			if (p.phone && p.alsoPad) || p.pad {
 				activePatches = append(activePatches, p)
 			}
 		}
@@ -1132,7 +1173,7 @@ func saveCPUFile(main, dir, id, name string) error {
 	var out strings.Builder
 	fmt.Fprintf(&out, "uuid %s\n", id)
 	for _, p := range codePatches {
-		if p.cpuSubcache == "" || (id == padCacheUUID && !p.padCPU) || overlayFile(p) != name {
+		if p.cpuSubcache == "" || (id == phoneCacheUUID && p.pad) || (id == padCacheUUID && !p.padCPU && !p.pad) || overlayFile(p) != name {
 			continue
 		}
 		if err := checkCPUCode(main+p.cpuSubcache, p); err != nil {
@@ -1465,7 +1506,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-12\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: PathRasterizer rotated surface size & disable rotated Metal render targets; 11: Duo CASecureIndicatorLayer fallback & 24B91034 patches
+	phoneCachePatchVersion = "phone-13\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: PathRasterizer rotated surface size & disable rotated Metal render targets; 11: Duo CASecureIndicatorLayer fallback & 24B91034 patches
 )
 
 func refreshCachePatches(root string) error {
