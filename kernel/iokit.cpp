@@ -583,7 +583,8 @@ struct Node {
   int keyboard = -1;  // slot on the panel link, or not a keyboard
   int mouse = -1;
   int gamepad = -1;
-  bool hotplug() const { return keyboard >= 0 || mouse >= 0 || gamepad >= 0; }
+  bool trackpad = false;
+  bool hotplug() const { return keyboard >= 0 || mouse >= 0 || gamepad >= 0 || trackpad; }
   std::vector<int> children;
   std::string socket;  // a package's service (iokit_package.h): where its daemon listens
 };
@@ -625,10 +626,12 @@ struct PadSettings {
   bool motion = true;
 };
 GamepadSlot g_gamepads[hostlink::kGamepads];
+InputSlot g_trackpad_device;
 
 InputSlot& input_slot(const Node& n) {
   if (n.keyboard >= 0) return g_keyboards[n.keyboard];
   if (n.gamepad >= 0) return g_gamepads[n.gamepad];
+  if (n.trackpad) return g_trackpad_device;
   return g_mice[n.mouse];
 }
 // backboardd receives device changes, but every process reads the same registry.
@@ -636,17 +639,21 @@ struct InputRegistry {
   shm::Lock lock;
   hostlink::DeviceInfo keyboards[hostlink::kKeyboards], mice[hostlink::kMice];
   hostlink::DeviceInfo gamepads[hostlink::kGamepads];
+  hostlink::DeviceInfo trackpad{};
   uint32_t pad_generation[hostlink::kGamepads]{};
   uint32_t keyboard_generation[hostlink::kKeyboards]{}, mouse_generation[hostlink::kMice]{};
+  uint32_t trackpad_generation{};
   PadSettings settings[hostlink::kGamepads];
 
   uint32_t& generation(const Node& n) {
     if (n.gamepad >= 0) return pad_generation[n.gamepad];
+    if (n.trackpad) return trackpad_generation;
     return n.mouse >= 0 ? mouse_generation[n.mouse] : keyboard_generation[n.keyboard];
   }
 
   hostlink::DeviceInfo& device(const Node& n) {
     if (n.gamepad >= 0) return gamepads[n.gamepad];
+    if (n.trackpad) return trackpad;
     return n.mouse >= 0 ? mice[n.mouse] : keyboards[n.keyboard];
   }
 };
@@ -2141,6 +2148,19 @@ void load() {
   add_devices(kUsageKeyboard, g_keyboards, &Node::keyboard);
   add_devices(2, g_mice, &Node::mouse);
   add_devices(kUsageGamepad, g_gamepads, &Node::gamepad);
+  if (!identity::mac()) {
+    for (size_t i = 0; i < g_nodes.size(); ++i) {
+      Node& nd = g_nodes[i];
+      if (!nd.hotplug() && nd.name == "pointer" && conforms(nd, "IOHIDEventService")) {
+        const Value* builtin = nd.props.get("Built-In");
+        if (builtin && builtin->t == Value::kBool && !builtin->b) {
+          nd.trackpad = true;
+          g_trackpad_device.node = static_cast<int>(i);
+          break;
+        }
+      }
+    }
+  }
   add_network_stack();
   add_smc();
   add_haptics();
@@ -2372,7 +2392,8 @@ void input_properties(const Node& node, Value& props, const uint32_t* generation
     if (key == "KeyboardEnabled") v.b = info.flags & 1;
     else if (key == "VendorID") v.num = info.vendor;
     else if (key == "ProductID") v.num = info.product;
-    else if (key == "LocationID") v.num = node.gamepad >= 0 ? 0x200 + node.gamepad :
+    else if (key == "LocationID") v.num = node.trackpad ? 0x300 :
+                                          node.gamepad >= 0 ? 0x200 + node.gamepad :
                                           node.mouse >= 0 ? 0x100 + node.mouse : node.keyboard + 1;
     else if (key == "Product" && *info.name) v.s = info.name;
     else if (key == "Manufacturer" && node.gamepad < 0) v.s = "";
@@ -2417,6 +2438,7 @@ void input_properties(const Node& node, Value& props, const uint32_t* generation
     }
     return;
   }
+  if (node.trackpad) return;
   Value globe;
   globe.t = Value::kBool;
   globe.b = info.flags & 2;
@@ -3930,6 +3952,8 @@ HidService* hid_service_for(uint32_t page, uint32_t usage) {
   for (auto& h : g_hid)
     if (h.usage_page == page && h.usage == usage && !g_nodes[h.node].hotplug()) return &h;
   for (auto& h : g_hid)
+    if (h.usage_page == page && h.usage == usage && g_nodes[h.node].trackpad && published(g_nodes[h.node])) return &h;
+  for (auto& h : g_hid)
     if (h.usage_page == page && h.usage == usage && g_nodes[h.node].keyboard < 0) return &h;
   return nullptr;
 }
@@ -4518,7 +4542,7 @@ void scale_from_host(HidService& d, float scale_delta, uint32_t phase, uint64_t 
   const uint32_t opts = (phase & 0xffu) << 24;
   const int32_t fixed = static_cast<int32_t>(scale_delta * 65536.f);
   q.h.timestamp = mach_time_of(d.input_time, time_ns);
-  q.h.sender = g_nodes[d.node].id;
+  q.h.sender = registry_id(object_data(d.node));
   q.h.options = opts;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
@@ -4981,6 +5005,8 @@ bool report_fits(const HidService& d) {
   return free > 3 * 560 + 4 + sizeof(HidEventHeader) + sizeof(HidScrollEventData);
 }
 
+void deliver_trackpad_input(HidService& p, const hostlink::Input& in);
+
 void deliver_report(const hostlink::Input& in) {
   if (in.kind == hostlink::Input::kKeyboardKey) return keyboard_key(in);
   if (in.kind == hostlink::Input::kGamepad)
@@ -4991,6 +5017,8 @@ void deliver_report(const hostlink::Input& in) {
     for (int i = 0; i < 4; ++i) pad.touch[i] = (in.a >> (i / 2) & 1) ? in.motion[i] : 0;
     return gamepad_report(pad, pad.buttons, pad.axes, in.time_ns, false, true);
   }
+  if (in.kind == hostlink::Input::kPointer || in.kind == hostlink::Input::kWheel)
+    return deliver_trackpad_input(*hid_service(g_trackpad_device.node), in);
   mouse_report(g_mice[in.slot], in.a, in.motion[0], in.motion[1], in.motion[2], in.motion[3], in.time_ns);
 }
 
@@ -5032,7 +5060,7 @@ void schedule_drain() {
 }
 
 void submit_report(InputSlot& slot, const hostlink::Input& in) {
-  if (slot.source != in.source) return;
+  if (!g_nodes[slot.node].trackpad && slot.source != in.source) return;
   HidService& d = *hid_service(slot.node);
   auto& pending = slot.pending;
   if (!pending.empty()) drain_reports(d);
@@ -5054,6 +5082,17 @@ void submit_report(InputSlot& slot, const hostlink::Input& in) {
     auto it = std::find_if(pending.begin() + burst, pending.end(), [&](const auto& old) { return old.kind == in.kind; });
     if (it != pending.end()) pending.erase(it);
     pending.push_back(in);
+  } else if (in.kind == hostlink::Input::kPointer || in.kind == hostlink::Input::kWheel) {
+    if (in.kind == hostlink::Input::kPointer && !(in.b & 1) &&
+        pending.back().kind == hostlink::Input::kPointer &&
+        pending.back().source == in.source && pending.back().a == in.a && pending.back().b == in.b) {
+      auto& last = pending.back();
+      last.time_ns = in.time_ns;
+      last.x += in.x;
+      last.y += in.y;
+    } else if (pending.size() < 2 * burst) {
+      pending.push_back(in);
+    }
   } else if (pending.back().a != in.a && pending.size() < 2 * burst) {
     pending.push_back(in);  // do not move a drag across a button transition
   } else {
@@ -5076,7 +5115,7 @@ void open_input(HidService& d) {
   } else if (n.gamepad >= 0) {
     auto& p = g_gamepads[n.gamepad];
     gamepad_report(p, p.buttons, p.axes, 0, true);
-  } else {
+  } else if (!n.trackpad) {
     enqueue_key(d, kUsagePageKeyboard, kUsageKeyboardPower, true);
     for (uint32_t key : g_keyboards[n.keyboard].held) enqueue_key(d, key >> 16, key & 0xffff, true);
   }
@@ -5122,7 +5161,7 @@ void hotplug_device(InputSlot& m, int source, const hostlink::DeviceInfo* next, 
           if (!settings.motion) hostlink::gamepad_motion(node.gamepad, false);
         }
       }
-    } else {
+    } else if (!node.trackpad) {
       auto& mouse = g_mice[node.mouse];
       if (mouse.buttons) mouse_report(mouse, 0, 0, 0, 0, 0, 0);
       mouse.buttons = 0;
@@ -5135,6 +5174,7 @@ void hotplug_device(InputSlot& m, int source, const hostlink::DeviceInfo* next, 
     d.queue = nullptr;
     d.notify_port = 0;
     d.owner = UINT64_MAX;
+    d.pointer_buttons = 0;
     service_changed(m.node, false);
   }
   {
@@ -5155,8 +5195,8 @@ void hotplug_device(InputSlot& m, int source, const hostlink::DeviceInfo* next, 
   if (present && !same) service_changed(m.node, true);
   if (!same || owner_changed)
     ILOG(kMissing, "%s %d %s (VID %04x PID %04x)",
-         node.keyboard >= 0 ? "keyboard" : node.gamepad >= 0 ? "gamepad" : "mouse",
-         node.keyboard >= 0 ? node.keyboard : node.gamepad >= 0 ? node.gamepad : node.mouse,
+         node.keyboard >= 0 ? "keyboard" : node.gamepad >= 0 ? "gamepad" : node.trackpad ? "trackpad" : "mouse",
+         node.keyboard >= 0 ? node.keyboard : node.gamepad >= 0 ? node.gamepad : node.trackpad ? 0 : node.mouse,
          !present ? "detached" : same ? "synced" : "attached",
          present ? next->vendor : 0, present ? next->product : 0);
 }
@@ -5187,7 +5227,7 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
     Child children[kPointerButtonCount];
   } __attribute__((packed)) q{};
   q.h.timestamp = mach_time_of(d.input_time, time_ns);
-  q.h.sender = g_nodes[d.node].id;
+  q.h.sender = registry_id(object_data(d.node));
   q.h.options = absolute ? kHidOptAbsolute : 0;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
@@ -5245,6 +5285,64 @@ pid_t g_hinge_reader;
 
 // Under g_hid_lock. The ringer is a persistent switch, handled separately.
 std::map<uint32_t, std::set<int>> g_key_sources;
+std::set<int> g_trackpad_sources;
+
+void ensure_trackpad_attached(int source) {
+  if (g_trackpad_device.node < 0) return;
+  g_trackpad_sources.insert(source);
+  if (published(g_nodes[g_trackpad_device.node])) return;
+  static const hostlink::DeviceInfo kInfo = [] {
+    hostlink::DeviceInfo d{};
+    d.vendor = 0x05ac;
+    d.product = 0x0265;
+    d.flags = 1 | 8;  // present | USB
+    snprintf(d.uuid, sizeof d.uuid, "idroid-virtual-trackpad");
+    snprintf(d.name, sizeof d.name, "iDroid Trackpad");
+    return d;
+  }();
+  hotplug_device(g_trackpad_device, source, &kInfo);
+}
+
+void deliver_trackpad_input(HidService& p, const hostlink::Input& in) {
+  if (in.kind == hostlink::Input::kPointer) {
+    if (!said_before(0x50494e54ULL)) {
+      logf("ikernel: first kPointer event: hid=1 dx=%.2f dy=%.2f btn=%u abs=%u",
+           in.x, in.y, in.a, in.b);
+    }
+    set_pointer_buttons(in.source, in.a & kPointerButtonMask);
+    pointer_from_host(p, in.x, in.y, in.time_ns, (in.b & 1) != 0);
+    return;
+  }
+  if (in.kind == hostlink::Input::kWheel) {
+    if (in.b == 1) {  // phased trackpad pinch scale
+      const uint32_t phase = in.a & 0xffu;
+      if (phase & 0x81u) {  // Began or MayBegin
+        if (g_phased_pointer.scale_active && g_phased_pointer.scale_source != in.source)
+          scale_from_host(p, 0.f, 8 /*Cancelled*/, in.time_ns);
+        g_phased_pointer.scale_active = true;
+        g_phased_pointer.scale_source = in.source;
+      } else if (!g_phased_pointer.scale_active || g_phased_pointer.scale_source != in.source) {
+        return;
+      }
+      if (phase & 0x0cu) g_phased_pointer.scale_active = false;  // Ended or Cancelled
+      scale_from_host(p, in.y, phase, in.time_ns);
+      return;
+    }
+    const uint32_t phase = in.a & 0xffu;
+    if (phase != 0) {
+      if (phase & 0x81u) {
+        if (g_phased_pointer.scroll_active && g_phased_pointer.scroll_source != in.source)
+          wheel_from_host(p, 0.f, 0.f, 8 /*Cancelled*/, in.time_ns);
+        g_phased_pointer.scroll_active = true;
+        g_phased_pointer.scroll_source = in.source;
+      } else if (!g_phased_pointer.scroll_active || g_phased_pointer.scroll_source != in.source) {
+        return;
+      }
+      if (phase & 0x0cu) g_phased_pointer.scroll_active = false;
+    }
+    wheel_from_host(p, in.y, in.x, phase, in.time_ns);
+  }
+}
 
 void panel_key(uint32_t key, bool down) {
   const uint32_t page = key >> 16, usage = key & 0xffff;
@@ -5356,6 +5454,11 @@ void input_from_host(const hostlink::Input& in) {
       if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer))
         pointer_from_host(*p, 0.0, 0.0, 0);
     }
+    g_trackpad_sources.erase(in.source);
+    if (g_trackpad_sources.empty() && g_trackpad_device.node >= 0 &&
+        published(g_nodes[g_trackpad_device.node])) {
+      hotplug_device(g_trackpad_device, g_trackpad_device.source, nullptr);
+    }
     return;
   }
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kTrackpad) {
@@ -5387,6 +5490,7 @@ void input_from_host(const hostlink::Input& in) {
         static const int touchscreen = hid_node_of(kUsagePageDigitizer, kUsageTouchScreen);
         if (touchscreen >= 0) return;
       }
+      ensure_trackpad_attached(in.source);
       HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
       // Relative trackpad: tap-to-click, drag, two-finger right-click and scroll.
       if (!p || in.a > 1) return;
@@ -5589,48 +5693,28 @@ void input_from_host(const hostlink::Input& in) {
     }
     panel_key(in.a, in.b != 0);
   } else if (in.kind == hostlink::Input::kPointer) {
+    if (g_trackpad_device.node >= 0) {
+      ensure_trackpad_attached(in.source);
+      submit_report(g_trackpad_device, in);
+      return;
+    }
     HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
-    if (!said_before(0x50494e54ULL)) {
-      logf("ikernel: first kPointer event: hid=%d dx=%.2f dy=%.2f btn=%u abs=%u",
-           p != nullptr ? 1 : 0, in.x, in.y, in.a, in.b);
+    if (!p) {
+      if (!said_before(0x50494e54ULL))
+        logf("ikernel: first kPointer event: hid=0 dx=%.2f dy=%.2f btn=%u abs=%u", in.x, in.y, in.a, in.b);
+      return;
     }
-    if (p) {
-      set_pointer_buttons(in.source, in.a & kPointerButtonMask);
-      pointer_from_host(*p, in.x, in.y, in.time_ns, (in.b & 1) != 0);
-    }
+    deliver_trackpad_input(*p, in);
   } else if (in.kind == hostlink::Input::kWheel) {
-    if (in.b == 1) {  // phased trackpad pinch scale
-      HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
-      if (!p) return;
-      const uint32_t phase = in.a & 0xffu;
-      if (phase & 0x81u) {  // Began or MayBegin
-        if (g_phased_pointer.scale_active && g_phased_pointer.scale_source != in.source)
-          scale_from_host(*p, 0.f, 8 /*Cancelled*/, in.time_ns);
-        g_phased_pointer.scale_active = true;
-        g_phased_pointer.scale_source = in.source;
-      } else if (!g_phased_pointer.scale_active || g_phased_pointer.scale_source != in.source) {
-        return;
-      }
-      if (phase & 0x0cu) g_phased_pointer.scale_active = false;  // Ended or Cancelled
-      scale_from_host(*p, in.y, phase, in.time_ns);
+    if (g_trackpad_device.node >= 0) {
+      ensure_trackpad_attached(in.source);
+      submit_report(g_trackpad_device, in);
       return;
     }
     HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
-    if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
+    if (!d && in.b != 1) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
     if (!d) return;
-    const uint32_t phase = in.a & 0xffu;
-    if (phase != 0) {
-      if (phase & 0x81u) {
-        if (g_phased_pointer.scroll_active && g_phased_pointer.scroll_source != in.source)
-          wheel_from_host(*d, 0.f, 0.f, 8 /*Cancelled*/, in.time_ns);
-        g_phased_pointer.scroll_active = true;
-        g_phased_pointer.scroll_source = in.source;
-      } else if (!g_phased_pointer.scroll_active || g_phased_pointer.scroll_source != in.source) {
-        return;
-      }
-      if (phase & 0x0cu) g_phased_pointer.scroll_active = false;
-    }
-    wheel_from_host(*d, in.y, in.x, phase, in.time_ns);
+    deliver_trackpad_input(*d, in);
   } else if (in.kind == hostlink::Input::kSensor) {
     for (const auto& m : kMotionSensors) {
       if (m.sensor != static_cast<int>(in.a)) continue;
