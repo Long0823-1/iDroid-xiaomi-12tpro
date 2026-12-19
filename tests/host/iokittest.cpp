@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -32,6 +33,7 @@
 #include "../../kernel/gpu.h"
 #include "../../kernel/hostlink.h"
 #include "../../kernel/identity.h"
+#include "../../kernel/device_id.h"
 #include "../../kernel/iokit.h"
 #include "../../kernel/iokit_package.h"
 #include "../../kernel/ipc.h"
@@ -50,13 +52,19 @@
 // so is path resolution (kernel/path.cpp), which finds the registry.
 namespace idroid {
 
-char g_exe_path[1024] = "/data/local/tmp/idroid/iokittest";
+char g_exe_path[1024] = {};
+
+// No thread starts unless a test asks for them: the last body asked for is kept, for a test to
+// run it itself.
 static int g_thread_spawns = 0;
 static bool g_run_host_threads = false;
+static void* (*g_thread_body)(void*) = nullptr;
 int create_host_thread(pthread_t* thread, const pthread_attr_t* attr, void* (*fn)(void*), void* arg) {
   ++g_thread_spawns;
+  g_thread_body = fn;
   if (g_run_host_threads) return pthread_create(thread, attr, fn, arg);
-  // Give the caller a thread it can detach, but leave swaps queued for inspection.
+  // Give the caller a thread it can detach, but leave swaps queued for inspection: a test runs
+  // the body itself where it wants it run.
   return pthread_create(thread, attr, [](void*) -> void* { return nullptr; }, nullptr);
 }
 
@@ -64,6 +72,11 @@ namespace vm {
 int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
   static uint32_t queues[3][0x10000 / sizeof(uint32_t)];
   static unsigned used;
+  static uint32_t frame_info_queue[0x4000 / sizeof(uint32_t)];
+  if (size == sizeof frame_info_queue) {
+    *addr = reinterpret_cast<uint64_t>(frame_info_queue);
+    return 0;
+  }
   if (size != sizeof queues[0] || used == 3) return 1;
   *addr = reinterpret_cast<uint64_t>(queues[used++]);
   return 0;
@@ -90,6 +103,7 @@ namespace identity {
 unsigned display_scale() { return 2; }
 bool mac() { return g_test_mac; }
 bool duo() { return false; }
+bool phone() { return !g_test_mac; }
 const Identity& get() {
   static Identity i;
   return i;
@@ -112,7 +126,18 @@ bool path_of(int32_t, char*, size_t) { return false; }
 
 namespace commpage {
 static int time_reads;
-uint64_t absolute_time() { ++time_reads; return 0; }
+// The guest's mach time: `now`, or the host's clock in its ticks where a test has times of
+// that clock made mach times.
+static uint64_t now;
+static bool follows_clock;
+uint64_t absolute_time() {
+  ++time_reads;
+  if (!follows_clock) return now;
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec)) * kTimebaseDenom /
+         kTimebaseNumer;
+}
 }  // namespace commpage
 
 static constexpr uint32_t kSwapSurfBase = 100;
@@ -130,16 +155,33 @@ static bool g_swap_blocked = false;
 static bool g_swap_release = false;
 
 namespace gpu {
-bool available = false, excluded = false;
+bool available = false, excluded = false, hosted = false;
+static std::vector<Shown> shown_swaps;  // what the host's screen has shown, told once
 bool present() { return available; }
+bool has_host() { return hosted; }
 bool kept_from(const char* name) { return excluded && !strcmp(name, "cameracaptured"); }
-bool kept_from_here() { return false; }
+bool kept_from_here() { return excluded; }
 int32_t open(uint32_t) { return 0; }
 void close(uint32_t) {}
-int32_t method(uint32_t, uint32_t, const std::vector<uint64_t>&, const std::string&, uint64_t,
-               std::vector<uint64_t>&, std::vector<uint8_t>&) { return 0; }
+// Echo the first and last scalar and a short, unaligned structure. Deliberately
+// leave the middle words untouched to check zero initialization in the reply.
+int32_t method(uint32_t, uint32_t, std::span<const uint64_t> in, const std::string&, uint64_t room,
+               std::span<uint64_t> out, std::vector<uint8_t>& bytes) {
+  if (in.size() > gpulink::kScalars) return -1;
+  if (!in.empty() && !out.empty()) {
+    out.front() = in.front();
+    out.back() = in.back();
+  }
+  if (room >= 3) bytes = {1, 2, 3};
+  return 0;
+}
 uint64_t event_port_open() { return 0; }
-int32_t event_method(uint64_t, uint32_t, const std::vector<uint64_t>&, std::vector<uint64_t>&) { return 0; }
+int32_t event_method(uint64_t name, uint32_t, std::span<const uint64_t> in, std::span<uint64_t> out) {
+  if (in.size() != 3 || out.size() != 2) return -1;
+  out[0] = name;
+  out[1] = in[2];
+  return 0;
+}
 bool event_wait(uint64_t, uint64_t, uint32_t) { return true; }
 void event_signal(uint64_t name, uint64_t value) {
   if (!g_swap_track_presents) return;
@@ -150,10 +192,22 @@ void event_signal(uint64_t name, uint64_t value) {
   g_swap_test_cv.notify_all();
 }
 gpulink::SwapResult swap_surface(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t,
-                                 uint32_t, uint32_t) {
+                                 uint32_t, uint64_t) {
   return gpulink::SwapResult::Separate;
 }
-bool present_surface(uint32_t, bool*, uint64_t, uint64_t, uint32_t, uint32_t) { return false; }
+bool present_surface(uint32_t, bool*, uint64_t, uint64_t, uint32_t, uint64_t) { return false; }
+void set_display_size(uint32_t, uint32_t) {}
+// The swaps shown, then a host with no display: the thread that carries them ends.
+int shown(int*, Shown* out, int max, uint32_t, unsigned) {
+  if (shown_swaps.empty()) return -2;
+  int n = 0;
+  for (; n < max && !shown_swaps.empty(); ++n) {
+    out[n] = shown_swaps.front();
+    shown_swaps.erase(shown_swaps.begin());
+  }
+  return n;
+}
+void frame_thread(bool) {}
 }  // namespace gpu
 
 static int g_changed_calls = 0;
@@ -171,10 +225,18 @@ static struct {
 namespace hostlink {
 int g_refresh_hz = 60;
 static InputSink deliver_input;
+DeviceInfo boot_keyboards[kKeyboards], boot_mice[kMice], boot_gamepads[kGamepads];
+void keyboard_leds(unsigned, int, uint32_t) {}
+void gamepad_owner(unsigned, int, uint32_t) {}
+void gamepad_color(unsigned, uint32_t) {}
+void gamepad_motion(unsigned, bool) {}
+void gamepad_motor(unsigned, uint32_t) {}
+void player_light(unsigned, uint32_t, uint32_t) {}
 void start() {}
 void set_input_sink(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
 void brightness(uint32_t) {}
+void color_matrix(const float[9]) {}
 void sensor_interval(Sensor, uint32_t) {}
 void set_scanout(bool (*)(Picture*), void (*)()) {}
 static void (*g_changed_hook)() = nullptr;
@@ -306,22 +368,17 @@ uint64_t trap(uint32_t, const uint64_t*) { return 0; }
 }  // namespace iosurface
 
 namespace scaler {
-int32_t method(uint32_t, const std::string&) { return 0; }
+static int transfers;
+int32_t method(uint32_t, const std::string&) { ++transfers; return 0; }
 bool knows(const iosurface::Props&) { return false; }
 void copy(const iosurface::Props&, const uint8_t*, Rect, const iosurface::Props&, uint8_t*, Box, uint32_t, bool) {}
 }  // namespace scaler
 
-struct RecordedNotify {
-  bool match;
-  uint64_t key;
-  uint32_t msg_id;
-  std::vector<uint8_t> body;
-};
-static std::vector<RecordedNotify> g_recorded_notifies;
-static uint64_t g_next_notifier_key = 0x50000;
-static std::vector<std::pair<uint64_t, uint64_t>> g_match_iter_by_key;
-
 namespace ipc {
+uint64_t io_interest_create(uint32_t, uint64_t) { abort(); }
+uint64_t io_matching_create(uint32_t, uint32_t) { abort(); }
+bool io_interest_alive(uint64_t) { abort(); }
+bool io_interest_notify(uint64_t, uint32_t, const void*, uint32_t) { abort(); }
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   if (name >= 0x3000 && name < 0x3100) {
     if (data) *data = gpu::kEventPortTag | (name - 0x3000);
@@ -334,28 +391,12 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   return mig::Kobj::kNone;
 }
 uint32_t kobject_port(mig::Kobj, uint64_t data) { return 0x4000 + static_cast<uint32_t>(data); }
-uint32_t io_object_port(uint32_t node) { return 0x4000 + node; }
+thread_local uint64_t g_last_io_object;  // a port name keeps no generation: what it was made for
+uint32_t io_object_port(uint64_t node) {
+  g_last_io_object = node;
+  return 0x4000 + node;
+}
 uint64_t kernel_send(uint32_t, uint32_t, const uint8_t*, uint32_t, uint64_t) { return 0; }
-uint64_t io_interest_create(uint32_t wake_port, uint64_t) {
-  return wake_port ? ++g_next_notifier_key : 0;
-}
-void io_interest_cancel(uint64_t) {}
-bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size) {
-  const auto* b = static_cast<const uint8_t*>(body);
-  g_recorded_notifies.push_back({false, key, msg_id, std::vector<uint8_t>(b, b + size)});
-  return true;
-}
-uint64_t io_match_create(uint32_t wake_port, uint64_t iter_data) {
-  if (!wake_port) return 0;
-  const uint64_t k = ++g_next_notifier_key;
-  g_match_iter_by_key.emplace_back(k, iter_data);
-  return k;
-}
-bool io_match_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size) {
-  const auto* b = static_cast<const uint8_t*>(body);
-  g_recorded_notifies.push_back({true, key, msg_id, std::vector<uint8_t>(b, b + size)});
-  return true;
-}
 }  // namespace ipc
 
 }  // namespace idroid
@@ -390,10 +431,8 @@ struct Val {
     return v;
   }
   static Val f32(float f) {
-    Val v;
-    v.kind = kNum;
+    Val v = f64(f);
     v.bits = 31;
-    memcpy(&v.n, &f, 4);
     return v;
   }
   static Val data(std::string x) { Val v; v.kind = kData; v.s = std::move(x); return v; }
@@ -553,10 +592,175 @@ static uint32_t* open_hid_queue(uint64_t node, uint64_t& conn) {
 
 static uint64_t ask_port(uint32_t id, mig::Kobj kind, uint64_t kobj_data, const std::string& data = {});
 
+static void test_trackpad_scroll(const uint32_t* pointer) {
+  using Input = hostlink::Input;
+  uint64_t now = 3'000'000'000;
+  auto contact = [&](uint32_t finger, uint32_t phase, float x = .5f, float y = .5f, bool same_sample = false) {
+    if (!same_sample) now += 8'000'000;
+    hostlink::deliver_input({.kind = Input::kTrackpad, .source = 2, .a = finger, .b = phase,
+                             .x = x, .y = y, .time_ns = now});
+  };
+  uint32_t offset = pointer[2];
+  // The queue carries a size word, a 28-byte header and a 28-byte scroll report.
+  auto scrolled = [&](int x, int y, double distance = -1.0) {
+    int32_t dx = 0, dy = 0;
+    const uint32_t end = pointer[2];
+    while (offset < end) {
+      const uint32_t* entry = pointer + 3 + offset / 4;
+      offset += 4 + entry[0];
+      if (entry[0] != 56 || entry[9] != 6) return false;
+      dx += static_cast<int32_t>(entry[12]);
+      dy += static_cast<int32_t>(entry[13]);
+    }
+    if (distance >= 0 && std::abs((dx * x + dy * y) * 40.0 / 65536 - distance) > 0.01)
+      return false;
+    return offset == end && (dx > 0) - (dx < 0) == x && (dy > 0) - (dy < 0) == y;
+  };
+  contact(0, 0);
+  contact(1, 0);
+  contact(0, 1, .5002f, .5003f);
+  contact(1, 1, .5002f, .5003f);
+  expect("two-finger tap tolerates small motion", pointer[2], offset);
+  contact(0, 2);
+  contact(1, 2);
+  const uint32_t* button = pointer + 3 + offset / 4;
+  expect("two-finger tap is still a secondary click", button[1 + (28 + 40) / 4], 2);
+  offset = pointer[2];
+
+  contact(0, 0);
+  contact(1, 0);
+  contact(0, 1, .55f);
+  expect("the first contact alone does not emit half a scroll", pointer[2], offset);
+  contact(1, 1, .55f, .5f, true);
+  expect("horizontal scroll tracks both fingers at the Mac wheel scale",
+         scrolled(-1, 0, identity::get().panel_width * .05), 1);
+  contact(1, 1, .55f, .45f);
+  contact(0, 1, .55f, .5f, true);
+  expect("scroll follows the centroid when only the second finger moves",
+         scrolled(0, 1, identity::get().panel_height * .025), 1);
+  contact(1, 2);
+  contact(0, 1, .65f, .4f);
+  contact(0, 2);
+  expect("lifting one finger ends scrolling without a click", pointer[2], offset);
+  offset = pointer[2];
+  contact(0, 0);
+  contact(1, 0);
+  contact(1, 3);
+  contact(0, 2);
+  expect("a cancelled contact suppresses the right click", pointer[2], offset);
+  offset = pointer[2];
+  contact(0, 0);
+  contact(1, 0);
+  hostlink::deliver_input({.kind = Input::kTrackpad, .source = 2, .a = 0, .b = 1, .x = .5f, .y = .45f});
+  expect("an untimestamped contact scrolls on arrival", scrolled(0, 1), 1);
+  hostlink::deliver_input({.kind = Input::kTrackpad, .source = 2, .a = 1, .b = 1, .x = .5f, .y = .55f});
+  expect("a later untimestamped movement cannot cancel the first", scrolled(0, -1), 1);
+  contact(0, 2);
+  contact(1, 2);
+  offset = pointer[2];
+  for (float step : {3.f, 16.f}) {
+    contact(0, 0);
+    contact(1, 0);
+    for (int i = 1; i <= 5; ++i) {
+      float dx = i * step / identity::get().panel_width;
+      contact(1, 1, .5f + dx);
+      contact(0, 1, .5f - dx, .5f, true);
+    }
+    contact(0, 2);
+    contact(1, 2);
+    expect("a pinch neither scrolls nor right-clicks", pointer[2], offset);
+    offset = pointer[2];
+  }
+  iokit::g_touch_rotate = 90;
+  contact(0, 0);
+  contact(1, 0);
+  contact(0, 1, .53f, .54f);
+  contact(1, 1, .53f, .54f, true);
+  contact(0, 2);
+  contact(1, 2);
+  expect("diagonal scrolling follows display rotation", scrolled(1, -1), 1);
+  iokit::g_touch_rotate = 0;
+
+  // A two-finger gesture often follows a tap to focus the document. The
+  // contacts arrive separately; do not inject a second primary click.
+  auto masks = [&](std::initializer_list<uint32_t> expected) {
+    const uint32_t end = pointer[2];
+    uint32_t at = offset;
+    offset = end;
+    for (auto mask : expected) {
+      if (at + 4 + 28 + 48 > end) return false;
+      const uint32_t* entry = pointer + 3 + at / 4;
+      if (entry[9] != 17 || entry[1 + (28 + 40) / 4] != mask) return false;
+      at += 4 + entry[0];
+    }
+    return at == end;
+  };
+  auto tap = [&] { contact(0, 0); contact(0, 2); };
+  tap();
+  offset = pointer[2];
+  contact(0, 0);
+  contact(0, 1, .5002f);
+  contact(1, 0);
+  contact(1, 2);
+  contact(0, 2);
+  expect("a secondary tap just after focus never presses the primary button", masks({2, 0}), 1);
+  tap();
+  offset = pointer[2];
+  contact(0, 0);
+  contact(1, 0);
+  contact(0, 1, .5f, .45f);
+  contact(1, 2);
+  contact(0, 2);
+  expect("scrolling immediately after a tap does not double-click", scrolled(0, 1), 1);
+  tap();
+  offset = pointer[2];
+  contact(0, 0);
+  contact(1, 0);
+  contact(0, 1, .55f, .45f);
+  contact(1, 1, .55f, .45f, true);
+  contact(1, 2);
+  contact(0, 2);
+  expect("a diagonal scroll after focus emits just one wheel report",
+         pointer[2] == offset + 60 && scrolled(-1, 1), 1);
+  tap();
+  offset = pointer[2];
+  contact(0, 0);
+  contact(0, 3);
+  expect("cancelling a second tap does not click", masks({}), 1);
+  tap();
+  tap();
+  expect("a deliberate double tap still clicks twice", masks({1, 0, 1, 0}), 1);
+  now += 400'000'000;
+  tap();
+  offset = pointer[2];
+  contact(0, 0);
+  contact(0, 1, .5002f);
+  contact(0, 1, .55f);
+  contact(0, 2, .55f);
+  expect("tap-and-drag presses before motion and releases on lift", masks({1, 1, 0}), 1);
+  contact(0, 0);
+  now += 400'000'000;
+  contact(0, 1, .55f);
+  contact(0, 3, .55f);
+  expect("a cancelled long-press drag releases the primary button", masks({1, 1, 0}), 1);
+
+  // Android reports back and forward alongside the three ordinary buttons.
+  // A mouse disconnect must not release another connection's primary drag.
+  hostlink::deliver_input({.kind = Input::kPointer, .source = 3, .a = 1});
+  offset = pointer[2];
+  hostlink::deliver_input({.kind = Input::kPointer, .source = 4, .a = 8 | 16 | 32});
+  const uint32_t* side = pointer + 3 + offset / 4;
+  expect("both side buttons have HID children", side[1 + 24 / 4], 3);  // header event_count
+  hostlink::deliver_input({.kind = Input::kPointer, .source = 4, .a = 16});
+  hostlink::deliver_input({.kind = Input::kDisconnected, .source = 4});
+  hostlink::deliver_input({.kind = Input::kDisconnected, .source = 3});
+  expect("side buttons preserve a drag, ignore unknown bits and release on unplug", masks({25, 17, 1, 0}), 1);
+}
+
 static void test_touch_startup() {
   using Input = hostlink::Input;
   uint64_t pointer_conn, touch_conn;
-  const auto* pointer = open_hid_queue(2, pointer_conn);
+  const auto* pointer = open_hid_queue(4, pointer_conn);
   if (!pointer || !hostlink::deliver_input || hid_request(2818, mig::Kobj::kIoConnect, pointer_conn).ret) {
     expect("open and arm pointer queue", 0, 1);
     return;
@@ -592,7 +796,7 @@ static void test_touch_startup() {
   // Keep the taps a second apart so the second cannot start a tap-and-drag.
   send(Input::kTouch, 1, 1, 0);  // touchscreen exists but isn't open yet
   expect("explicit trackpad tap works before touchscreen opens", tap_trackpad(1'000'000'000), 1);
-  const auto* touch = open_hid_queue(3, touch_conn);
+  const auto* touch = open_hid_queue(5, touch_conn);
   if (!touch) {
     expect("open touchscreen queue", 0, 1);
     return;
@@ -610,6 +814,7 @@ static void test_touch_startup() {
   send(Input::kTouch, 1, 0, 2);
   expect("ready touchscreen receives both down and up", touch_down_tail != 0 && touch[2] > touch_down_tail, 1);
   expect("ready direct touch does not move the trackpad queue", pointer[2], pointer_tail);
+  test_trackpad_scroll(pointer);
 
   const uint32_t saved = g_log_mask;
   for (bool trace : {false, true}) {
@@ -855,6 +1060,50 @@ static mig::ReplySpec call_method(uint64_t conn, uint32_t selector, const std::v
   return out;
 }
 
+static void test_scaler_host_fallbacks() {
+  constexpr int32_t unsupported = static_cast<int32_t>(0xe00002c7);
+  constexpr uint32_t event = 0x3001;
+  std::string match;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>AppleM2ScalerCSCDriver</string></dict>");
+  const auto node = ask_port(2873, mig::Kobj::kIoObject, 0, match);
+  const auto driver = node == ~0ull ? ~0ull : ask_port(2862, mig::Kobj::kIoObject, node, std::string(4, 0));
+  expect("open CPU scaler fallback fixture", driver != ~0ull, 1);
+  if (driver == ~0ull) return;
+  auto call = [&](uint64_t scalar, const std::string& bytes, size_t count = 1) {
+    std::vector<uint64_t> scalars(count, 0);
+    if (!scalars.empty()) scalars.back() = scalar;
+    return call_method(driver, 1, scalars, bytes.data(), bytes.size(), 0).ret;
+  };
+  const int before = scaler::transfers;
+  std::string transfer(0x1b0, 0);
+  strcpy(g_exe_path, "/usr/libexec/backboardd");
+  expect("CPU-only backboardd", call(0, transfer), 0);
+  gpu::available = true;
+  expect("record-only backboardd stays on CPU", call(0, transfer), 0);
+  expect("record-only still rejects shared events", call(event, transfer), unsupported);
+  gpu::hosted = true;
+  expect("live Metal backboardd falls back", call(0, transfer), unsupported);
+  gpu::hosted = false;
+  expect("exited host allows event-free CPU transfer", call(0, transfer), 0);
+  expect("exited host still rejects shared events", call(event, transfer), unsupported);
+  expect("unsupported extended transfer", call(0, transfer + "more"), unsupported);
+  expect("event in final scalar slot", call(event, transfer, 16), unsupported);
+  expect("oversized scalar list rejected", call(0, transfer, 17), unsupported);
+  gpu::hosted = true;
+  gpu::excluded = true;
+  expect("excluded backboardd stays on CPU", call(0, transfer), 0);
+  gpu::excluded = false;
+  strcpy(g_exe_path, "/usr/libexec/backboardd-helper");
+  expect("only exact basename matches", call(0x4001, transfer), 0);
+  expect("scalar GPU event", call(event, transfer), unsupported);
+  memcpy(transfer.data() + 0x1ac, &event, 4);
+  expect("last in-band GPU event", call(0, transfer), unsupported);
+  expect("only supported requests reached CPU scaler", scaler::transfers - before, 5);
+  gpu::hosted = false;
+  gpu::available = false;
+  g_exe_path[0] = 0;
+}
+
 static void* alloc_guest_ool(size_t size) {
   for (uint64_t hint : {0x200000000ull, 0x300000000ull, 0x400000000ull}) {
     void* p = mmap(reinterpret_cast<void*>(hint), size, PROT_READ | PROT_WRITE,
@@ -864,6 +1113,52 @@ static void* alloc_guest_ool(size_t size) {
     munmap(p, size);
   }
   return nullptr;
+}
+
+// Run in a child before the parent loads its GPU-less registry.
+static void test_gpu_methods() {
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>IOAcceleratorES</string></dict>");
+  put32(type, gpu::kBundleClient);
+  const auto iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+  const auto node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+  const auto conn = ask_port(2862, mig::Kobj::kIoObject, node, type);
+  expect("open GPU client", conn != ~0ull, 1);
+  if (conn == ~0ull) return;
+  auto check = [](const char* label, const mig::ReplySpec& reply, const std::string& want) {
+    expect(label, !reply.ret && std::string(reply.payload.begin(), reply.payload.end()) == want, 1);
+  };
+  check("no GPU scalars", call_method(conn, 0, {}, nullptr, 0, 0), std::string(16, 0));
+  std::vector<uint64_t> words(16);
+  words.front() = 0x123456789abcdef0ull;
+  words.back() = 0xfedcba9876543210ull;
+  std::string want;
+  putInband(want, "\1\2\3", 3);
+  put32(want, 16);
+  for (auto v : words) put64(want, v);
+  put64(want, 0);
+  check("GPU reply padding and scalar limit", call_method(conn, 0, words, nullptr, 0, 4096, 17), want);
+  auto* dst = static_cast<char*>(alloc_guest_ool(4));
+  expect("guest memory for GPU reply", dst != nullptr, 1);
+  if (dst) {
+    dst[3] = 4;
+    std::string ool(8, 0);
+    put64(ool, 3);
+    check("async GPU reply out of line",
+          call_method(conn, 0, {}, nullptr, 0, 0, 0, reinterpret_cast<uint64_t>(dst), 4, true), ool);
+    expect("only the GPU result is written", memcmp(dst, "\1\2\3\4", 4), 0);
+    munmap(dst, 4);
+  }
+  words.push_back(1);
+  expect("oversized GPU input reaches method intact", call_method(conn, 0, words, nullptr, 0, 0).ret, -1);
+
+  want.clear();
+  put32(want, 0);
+  put32(want, 2);
+  put64(want, 7);
+  put64(want, 42);
+  put64(want, 0);
+  check("GPU event scalars", call_method(gpu::kEventPortTag | 7, 11, {1, 2, 42}, nullptr, 0, 0, 2), want);
 }
 
 template <typename Fn>
@@ -1059,6 +1354,12 @@ static void test_aks_ref_key_dispatch() {
   constexpr int32_t kBadArg = static_cast<int32_t>(0xe00002c2);
   constexpr int32_t kNoSpace = static_cast<int32_t>(0xe00002db);
   constexpr int32_t kUnsupported = static_cast<int32_t>(0xe00002c7);
+  constexpr int32_t kNotFound = static_cast<int32_t>(0xe00002f0);
+  static constexpr uint8_t kAksTestKey[aks::kMasterKeySize] = {
+      0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30,
+      0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40,
+  };
+  aks::set_master_key_for_test(kAksTestKey);
 
   std::string match, type;
   putCStr(match, "<dict><key>IOProviderClass</key><string>AppleKeyStore</string></dict>");
@@ -1218,6 +1519,18 @@ static void test_aks_ref_key_dispatch() {
                logged.find("AppleKeyStore type 0 selector 11") != std::string::npos &&
                logged.find("AppleKeyStore type 0 selector 43") != std::string::npos,
            1);
+    expect("AKS selector 10 wraps 16B key to 24B ciphertext without leaking plaintext",
+           unwrap_in.size() == 24 &&
+               memmem(unwrap_in.data(), unwrap_in.size(), wrap_secret, sizeof wrap_secret) == nullptr,
+           1);
+    expect("AKS selector 11 rejects mismatched keybag handle",
+           call_method(aks_conn, 11, {1, 10}, unwrap_in.data(), unwrap_in.size(), 128, 0).ret, kBadArg);
+    expect("AKS selector 10 rejects kKeyClassAkpu with kIOReturnNotFound",
+           call_method(aks_conn, 10, {0, aks::kKeyClassAkpu, 0}, wrap_secret, sizeof wrap_secret, 128, 1).ret,
+           kNotFound);
+    expect("AKS selector 11 rejects kKeyClassAkpu with kIOReturnNotFound",
+           call_method(aks_conn, 11, {0, aks::kKeyClassAkpu}, unwrap_in.data(), unwrap_in.size(), 128, 0).ret,
+           kNotFound);
   }
 
   // Unknown AKS selector 43 op and non-symmetric key type return kIOReturnUnsupported
@@ -1298,6 +1611,16 @@ static void test_credential_manager() {
            static_cast<int32_t>(0xe00002db));  // kIOReturnNoSpace
     expect("room for a value", acm_call(conn, command(id), 4, reply, logged), 0);
   }
+  auto env_req = [&](uint32_t var) {
+    std::string req = command(0x19);
+    put32(req, var);
+    return req;
+  };
+  for (uint32_t var : {16u, 20u}) {
+    expect("absent macOS preboot env var", acm_call(conn, env_req(var), 128, reply, logged),
+           static_cast<int32_t>(0xe00002f0));  // kIOReturnNotFound
+  }
+  expect("other env var returns zero", acm_call(conn, env_req(69), 128, reply, logged), 0);
 }
 
 // Threads that look services up and open them all at once, from the process's first call on, which
@@ -1320,6 +1643,69 @@ static void* use_services(void* arg) {
   return nullptr;
 }
 
+// Two mice that keep replacing each other in slot 1 while another thread looks one of them up by
+// its name: each lookup must answer with that mouse's own attachment, never with the one that
+// replaced it after its properties matched. One replacement moves the generation by one, so
+// "Mouse A" only ever has generations of one parity. The replacements start once the lookups
+// have. After each arrival of mouse A they wait for a lookup to find it and for the next one to
+// begin, then replace it a little later each round, so the replacements land all along that
+// lookup's scan. Each wait is bounded, and the rounds go on until the lookups have found mouse A
+// often enough (or a bound is reached), whatever the threads' scheduling.
+static constexpr int kMaxReplacements = 40000, kWantFound = 1000;
+static const hostlink::DeviceInfo kMouseA{123, 458, 1, "6f0d4c2e-9a51-4b7e-8c3d-1e2f3a4b5c6d", "Mouse A"};
+static const hostlink::DeviceInfo kMouseB{123, 459, 1, "0a9b8c7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d", "Mouse B"};
+static std::atomic<bool> g_looking{false}, g_replacing{false};
+static std::atomic<int> g_found_a{0}, g_lookups{0};
+static void* replace_mice(void*) {
+  using Clock = std::chrono::steady_clock;
+  auto wait = [](std::atomic<int>& counter, int seen, std::chrono::microseconds bound) {
+    const auto until = Clock::now() + bound;
+    while (counter == seen && Clock::now() < until) {}
+  };
+  while (!g_looking) {}
+  for (int i = 0; i < kMaxReplacements && g_found_a < kWantFound; ++i) {
+    const bool a = i & 1;
+    hostlink::deliver_input({.kind = hostlink::Input::kMouseDevice, .slot = 1,
+                             .device = a ? &kMouseA : &kMouseB, .source = 3});
+    if (!a) continue;
+    wait(g_found_a, g_found_a.load(), std::chrono::milliseconds(2));
+    wait(g_lookups, g_lookups.load(), std::chrono::milliseconds(2));
+    const auto until = Clock::now() + std::chrono::microseconds((i / 2) % 64 * 4);
+    while (Clock::now() < until) {}
+  }
+  g_replacing = false;
+  return nullptr;
+}
+
+static void test_match_during_replacement() {
+  hostlink::deliver_input({.kind = hostlink::Input::kMouseDevice, .slot = 1, .device = &kMouseA, .source = 3});
+  std::string filter;
+  putCStr(filter, "<dict><key>Product</key><string>Mouse A</string></dict>");
+  expect("find mouse A", ask_port(2873, mig::Kobj::kIoMain, 0, filter) != ~0ull, 1);
+  const uint64_t first = ipc::g_last_io_object >> 32;
+  // Mouse B is in before the lookups start: each lookup that finds mouse A found one the
+  // replacing thread brought back, so none can count without a replacement.
+  hostlink::deliver_input({.kind = hostlink::Input::kMouseDevice, .slot = 1, .device = &kMouseB, .source = 3});
+  expect("mouse A gone before the replacements", ask_port(2873, mig::Kobj::kIoMain, 0, filter) == ~0ull, 1);
+  g_replacing = true;
+  pthread_t t;
+  if (pthread_create(&t, nullptr, replace_mice, nullptr)) {
+    expect("start the replacing thread", 0, 1);
+    return;
+  }
+  int wrong = 0;
+  g_looking = true;
+  while (g_replacing) {
+    ++g_lookups;
+    if (ask_port(2873, mig::Kobj::kIoMain, 0, filter) == ~0ull) continue;  // mouse B is in
+    ++g_found_a;
+    if (((ipc::g_last_io_object >> 32) - first) & 1) ++wrong;
+  }
+  pthread_join(t, nullptr);
+  expect("lookups during replacement found mouse A", g_found_a >= kWantFound, 1);
+  expect("lookups during replacement name mouse A's own attachment", wrong, 0);
+}
+
 static void test_swap() {
   using Result = gpulink::SwapResult;
   auto check = [](bool ready, bool shown, bool copy, bool signaled, Result want, int calls) {
@@ -1340,6 +1726,41 @@ static void test_swap() {
   check(true, true, false, true, Result::Held, 12);
   check(true, true, true, false, Result::Copied, 123);
   check(true, true, true, true, Result::Released, 123);
+  const auto released = static_cast<uint64_t>(Result::Released);
+  expect("lost swap reply cannot authorize panel read",
+         gpulink::swap_reply(false, released) == Result::Unconfirmed, 1);
+  expect("missing swap result", gpulink::swap_reply(true, 0) == Result::Unconfirmed, 1);
+  expect("invalid swap result", gpulink::swap_reply(true, released + 2) == Result::Unconfirmed, 1);
+  for (uint64_t value = 1; value <= released; ++value)
+    expect("acknowledged swap result", gpulink::swap_reply(true, value) == static_cast<Result>(value), 1);
+
+  // The swap asked of a host that may be from before its id and time (ask_swap): `answers` are
+  // the host's, in order, to the forms asked, w the whole request and p the one without them.
+  constexpr int32_t kRefused = static_cast<int32_t>(0xe00002c2), kLost = static_cast<int32_t>(0xe00002d8);
+  auto asked = [&](std::initializer_list<int32_t> answers, bool* plain, int32_t want, const char* forms) {
+    std::string got;
+    auto next = answers.begin();
+    const int32_t result = gpulink::ask_swap(
+        [&](bool whole) {
+          got += whole ? 'w' : 'p';
+          return next != answers.end() ? *next++ : -1;
+        },
+        kRefused, plain);
+    expect("swap asked: the result", result, want);
+    expect("swap asked: the forms it was asked in", got == forms ? 1 : 0, 1);
+  };
+  bool plain = false;
+  asked({0}, &plain, 0, "w");
+  expect("swap asked: a host that takes the whole request is asked nothing else", plain ? 1 : 0, 0);
+  asked({kLost}, &plain, kLost, "w");
+  expect("swap asked: a lost reply is not asked again in any form", plain ? 1 : 0, 0);
+  asked({kRefused, kRefused}, &plain, kRefused, "wp");
+  expect("swap asked: a request refused in both forms says nothing of the host", plain ? 1 : 0, 0);
+  asked({kRefused, 0}, &plain, 0, "wp");
+  expect("swap asked: a host that refuses the whole request takes it without the id and time", plain ? 1 : 0, 1);
+  asked({0}, &plain, 0, "p");
+  asked({kLost}, &plain, kLost, "p");
+  expect("swap asked: and is asked that way from then on", plain ? 1 : 0, 1);
 }
 
 // AppleKeyStore selector 17 (aks_get_device_state) and 35 (aks_get_extended_device_state, read by
@@ -1497,12 +1918,27 @@ int main() {
       {"props", Val::dictOf({})},
       {"children", Val::arrOf({})},
   });
+  Val mouse = Val::dictOf({
+      {"name", Val("mouse")}, {"class", Val("IOHIDEventDriver")},
+      {"chain", Val::arrOf({Val("IOHIDEventService"), Val("IOService")})},
+      {"id", Val(8)}, {"planes", Val(1)},
+      {"props", Val::dictOf({{"PrimaryUsagePage", Val(1)}, {"PrimaryUsage", Val(2)}, {"Product", Val("Mouse")}})},
+      {"children", Val::arrOf({})},
+  });
+  Val pad = Val::dictOf({
+      {"name", Val("gamepad")}, {"class", Val("IOHIDEventDriver")},
+      {"chain", Val::arrOf({Val("IOHIDEventService"), Val("IOService")})},
+      {"id", Val(9)}, {"planes", Val(1)},
+      {"props", Val::dictOf({{"PrimaryUsagePage", Val(1)}, {"PrimaryUsage", Val(5)}, {"Product", Val("Game Controller")},
+                            {"GameControllerCategory", Val("mfi")}})},
+      {"children", Val::arrOf({})},
+  });
   Val platform = Val::dictOf({
       {"name", Val("D27AP")},
       {"class", Val("AppleARMPE")},
       {"chain", Val::arrOf({Val("AppleARMPE"), Val("IOPlatformExpert"), Val("IOService"),
                             Val("IORegistryEntry"), Val("OSObject")})},
-      {"id", Val(8)},
+      {"id", Val(10)},
       {"planes", Val(1)},
       {"props", Val::dictOf({
           {"IOPlatformSerialNumber", Val("F2LXJ0NN0D27")},
@@ -1512,16 +1948,28 @@ int main() {
       })},
       {"children", Val::arrOf({})},
   });
+  // The device tree's /product, as the iPhone 14's has it: a notch, no island.
+  Val product = Val::dictOf({
+      {"name", Val("product")},
+      {"class", Val("IOService")},
+      {"chain", Val::arrOf({Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+      {"id", Val(14)},
+      {"planes", Val(2)},
+      {"props", Val::dictOf({
+          {"artwork-device-subtype", Val::data(std::string("\xe4\x09\0\0", 4))},  // 2532
+      })},
+      {"children", Val::arrOf({})},
+  });
   Val dtRoot = Val::dictOf({
       {"name", Val("device-tree")},
       {"class", Val("IOService")},
       {"chain", Val::arrOf({Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
-      {"id", Val(9)},
+      {"id", Val(11)},
       {"planes", Val(2)},
       {"props", Val::dictOf({
           {"name", Val::data(std::string("device-tree\0", 12))},
       })},
-      {"children", Val::arrOf({})},
+      {"children", Val::arrOf({product})},
   });
   Val surfaceRoot = Val::dictOf({
       {"name", Val("IOSurfaceRoot")},
@@ -1546,6 +1994,12 @@ int main() {
       {"name", Val("IOResources")}, {"class", Val("IOResources")}, {"id", Val(12)}, {"planes", Val(1)},
       {"chain", Val::arrOf({Val("IOResources"), Val("IOService")})},
   });
+  Val scaler = Val::dictOf({
+      {"name", Val("AppleM2ScalerCSCDriver")}, {"class", Val("AppleM2ScalerCSCDriver")},
+      {"chain", Val::arrOf({Val("AppleM2ScalerCSCDriver"), Val("IOService")})},
+      {"id", Val(13)}, {"planes", Val(1)}, {"props", Val::dictOf({})},
+      {"children", Val::arrOf({})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -1553,7 +2007,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, hid_node("stylus", 10, 0xD, 0x20), surfaceRoot, keystore, resources})},
+      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources, scaler, hid_node("stylus", 15, 0xD, 0x20)})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -1588,9 +2042,24 @@ int main() {
 
   shm::init();
   iokit::init();
+  hostlink::boot_mice[1] = {123, 456, 1, "20aa1f43-243d-49c3-8861-2a8b370aed3a", "Composite Keyboard"};
+  hostlink::boot_gamepads[2] = {0x045e, 0x0b13, 1, "805160ff-b9e7-41c3-8c07-a756ad12a678", "Xbox Wireless Controller"};
+  iokit::init_input();
   iokit::init_panel_power();
   path::set_root(root);
 
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      gpu::available = true;
+      test_gpu_methods();
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    int status = 0;
+    expect("GPU method replies", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
   // The registry loads once per process. Check the camera's class chain on
   // separate boots, including a GPU available only to wallpaper providers.
   std::string cameraClass;
@@ -1606,6 +2075,39 @@ int main() {
     int status = 0;
     expect(excluded ? "camera excluded" : "camera accelerated",
            child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+  // --dynamic-island: /product says it has an island, with the shape of the island iPhone
+  // nearest the panel (an iPhone 15's 393 x 852 pt at 2x: subtype 2556, 55 pt corners).
+  // Without it, /product stays the notch's (the parent's registry, below).
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      iokit::g_dynamic_island = true;
+      iokit::g_panel_width = 786;
+      iokit::g_panel_height = 1704;
+      std::string match;
+      putCStr(match, "<dict><key>IONameMatch</key><string>product</string></dict>");
+      const uint64_t node = ask_port(2873, mig::Kobj::kIoMain, 0, match);
+      expect("find product", node != ~0ull, 1);
+      std::string reply;
+      for (auto [key, want] : {std::pair<const char*, std::string>{"island-notch-location", std::string("\1\0\0\0", 4)},
+                               {"artwork-device-subtype", std::string("\xfc\x09\0\0", 4)},
+                               {"display-corner-radius", std::string("\x6e\0\0\0\2\0\0\0", 8)}}) {
+        std::string ask_key;
+        putCStr(ask_key, key);
+        put32(ask_key, 16);
+        expect(key, ask(2812, static_cast<uint32_t>(node), ask_key, &reply), 0);
+        if (reply.size() < 4 + want.size() || u32At(reply, 0) != want.size() || reply.substr(4, want.size()) != want) {
+          printf("FAIL island %s\n", key);
+          ++failures;
+        }
+      }
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    int status = 0;
+    expect("island product", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
   }
 
   // Run before the parent's first IOKit call so these threads race on load().
@@ -1623,6 +2125,35 @@ int main() {
   test_surface_copyout();
 
   std::string payload;
+  // Before a panel connects, only the boot mouse must match, with its own identity.
+  std::string filter;
+  putCStr(filter, "<dict><key>PrimaryUsage</key><integer>2</integer></dict>");
+  expect("empty mouse slot", ask(2844, 2, filter, &payload), 0);
+  expect("absent mouse must not match", u32At(payload, 0), 0);
+  filter.clear();
+  putCStr(filter, "<dict><key>IONameMatch</key><string>mouse1</string></dict>");
+  const uint64_t bootMouse = ask_port(2873, mig::Kobj::kIoMain, 0, filter);
+  expect("find boot mouse", bootMouse != ~0ull, 1);
+  filter.clear();
+  putCStr(filter, "<dict><key>Product</key><string>Composite Keyboard</string></dict>");
+  expect("boot mouse identity", ask(2844, bootMouse, filter, &payload), 0);
+  expect("advertise boot mouse before panel", u32At(payload, 0), 1);
+  filter.clear();
+  putCStr(filter, "<dict><key>PrimaryUsage</key><integer>5</integer></dict>");
+  expect("empty controller slot", ask(2844, 3, filter, &payload), 0);
+  expect("absent controller must not match", u32At(payload, 0), 0);
+  filter.clear();
+  putCStr(filter, "<dict><key>IONameMatch</key><string>gamepad2</string>"
+                  "<key>GameControllerCategory</key><string>xbox</string>"
+                  "<key>Product</key><string>Xbox Wireless Controller</string></dict>");
+  mig::Request match{};
+  match.id = 2873;
+  match.data = reinterpret_cast<const uint8_t*>(filter.data());
+  match.data_size = filter.size();
+  mig::ReplySpec result;
+  expect("advertise correct controller profile before panel",
+         iokit::serve(mig::Kobj::kIoObject, match, result) && !result.ret && result.ports.size() == 1 && result.ports[0], 1);
+
   // io_registry_entry_get_property_bytes (2812): a bool is "Yes"/"No", as XNU's
   // is_io_registry_entry_get_property_bytes makes it; a missing property is
   // kIOReturnNoResources; a buffer too small is kIOReturnIPCError, with nothing copied.
@@ -1646,6 +2177,16 @@ int main() {
   putCStr(miss, "Missing");
   put32(miss, 16);
   expect("get_property_bytes missing", ask(2812, 1, miss), kIOReturnNoResources);
+  {
+    std::string match;
+    putCStr(match, "<dict><key>IONameMatch</key><string>product</string></dict>");
+    const uint64_t node = ask_port(2873, mig::Kobj::kIoMain, 0, match);
+    std::string island;
+    putCStr(island, "island-notch-location");
+    put32(island, 16);
+    expect("no island without --dynamic-island",
+           ask(2812, static_cast<uint32_t>(node), island), kIOReturnNoResources);
+  }
   std::string text;
   putCStr(text, "Text");
   put32(text, 2);
@@ -1709,7 +2250,7 @@ int main() {
   iokit::g_panel_width = 0;
   iokit::g_panel_height = 0;
 
-  auto fb_opened = hid_request(2862, mig::Kobj::kIoObject, 4, 0);
+  auto fb_opened = hid_request(2862, mig::Kobj::kIoObject, 6, 0);
   uint64_t fb_conn = 0;
   expect("open IOMobileFramebufferShim",
          (!fb_opened.ret && fb_opened.ports.size() == 1 &&
@@ -1735,8 +2276,9 @@ int main() {
     expect("padded method reply with scalars", payload == want, 1);
   }
 
-  auto sendSwap = [&](const uint32_t ids[5], const int32_t dst[4], uint32_t mask) {
+  auto sendSwap = [&](const uint32_t ids[5], const int32_t dst[4], uint32_t mask, uint64_t requested = 0) {
     std::string inband(0x2d0, '\0');
+    memcpy(&inband[0], &requested, 8);  // timestamp 1: the presentation time asked for
     memcpy(&inband[0x98], ids, 20);
     if (dst) {
       memcpy(&inband[0x11c], dst, 16);
@@ -2014,6 +2556,161 @@ int main() {
            1);
   }
 
+  // The display's frame info (IOMobileFramebuffer's selectors 72 to 74 and notification 3):
+  // the times the swaps were on the glass, which QuartzCore's display timer keeps its beat by.
+  {
+    auto fbMethod = [&](uint32_t selector, std::initializer_list<uint64_t> in, uint32_t scalar_out,
+                        uint32_t inband_out, std::string* name = nullptr, std::vector<uint64_t>* scalars = nullptr) {
+      std::string req, pl;
+      put32(req, selector);
+      put32(req, static_cast<uint32_t>(in.size()));
+      for (uint64_t v : in) put64(req, v);
+      put32(req, 0);  // no struct input
+      put64(req, 0);  // ool_in
+      put64(req, 0);  // ool_in_size
+      put32(req, inband_out);
+      put32(req, scalar_out);
+      put64(req, 0);  // ool_addr
+      put64(req, 0);  // ool_out
+      int32_t ret = ask(2865, static_cast<uint32_t>(fb_conn), req, &pl, mig::Kobj::kIoConnect);
+      if (ret) return ret;
+      std::string bytes = inbandFrom(pl);
+      if (name) *name = std::string(bytes.c_str());
+      size_t at = 4 + ((bytes.size() + 3) & ~size_t{3});
+      if (scalars && at + 4 <= pl.size()) {
+        scalars->assign(u32At(pl, at), 0);
+        if (at + 4 + scalars->size() * 8 <= pl.size()) memcpy(scalars->data(), pl.data() + at + 4, scalars->size() * 8);
+      }
+      return ret;
+    };
+    const uint64_t interval = commpage::kFrequency / 60;
+    std::string name;
+    std::vector<uint64_t> told;
+
+    // Nothing tells when a swap was on the glass without the GPU's host: no value is named,
+    // and the compositor's timer runs free.
+    expect("frame info: asked of a display no host shows", fbMethod(74, {0}, 2, 0x40, &name, &told), 0);
+    expect("frame info: no value without a host", told.size() == 2 && told[0] == 0 && name.empty() ? 1 : 0, 1);
+    expect("frame info: no queue without a host",
+           hid_request(2863, mig::Kobj::kIoConnect, fb_conn, 3).ret, static_cast<int32_t>(0xe00002c7));
+
+    gpu::hosted = true;
+    expect("frame info: the first value", fbMethod(74, {0}, 2, 0x40, &name, &told), 0);
+    expect("frame info: two values, by a data queue", told.size() == 2 && told[0] == 2 && told[1] == 1 ? 1 : 0, 1);
+    expect("frame info: value 0 is the presentation time", name == "Presentation_time" ? 1 : 0, 1);
+    expect("frame info: the second value", fbMethod(74, {1}, 2, 0x40, &name), 0);
+    expect("frame info: value 1 is the presentation asked for", name == "Requested_presentation" ? 1 : 0, 1);
+    expect("frame info: no third value", fbMethod(74, {2}, 2, 0x40), static_cast<int32_t>(0xe00002c2));
+
+    // As the framework sets it up: the queue's port and memory, the values wanted, then on.
+    auto port = hid_request(2818, mig::Kobj::kIoConnect, fb_conn, 3);
+    auto mapped = hid_request(2863, mig::Kobj::kIoConnect, fb_conn, 3);
+    uint64_t addr = 0, size = 0;
+    if (mapped.payload.size() >= 16) {
+      memcpy(&addr, mapped.payload.data(), 8);
+      memcpy(&size, mapped.payload.data() + 8, 8);
+    }
+    expect("frame info: the queue's port and memory", port.ret == 0 && mapped.ret == 0 && addr && size == 0x4000 ? 1 : 0, 1);
+    const uint32_t* queue = reinterpret_cast<const uint32_t*>(addr);
+    if (!queue) return 1;
+    expect("frame info: an empty queue of its size", queue[0] == 0x4000 - 12 - 28 && queue[1] == queue[2] ? 1 : 0, 1);
+    // The next entry of the queue, as the framework reads one: its size, then 64-bit words.
+    uint32_t read_to = queue[2];
+    std::vector<uint64_t> words;
+    auto report = [&]() {
+      words.clear();
+      if (queue[2] == read_to) return false;
+      uint32_t bytes = 0;
+      const uint8_t* entry = reinterpret_cast<const uint8_t*>(queue + 3) + read_to;
+      memcpy(&bytes, entry, 4);
+      words.assign(bytes / 8, 0);
+      memcpy(words.data(), entry + 4, bytes);
+      read_to += 4 + bytes;
+      return true;
+    };
+    const uint32_t off_ids[5] = {20, 7, 0, 0, 0};
+    commpage::now = 100 * interval + 5;
+    expect("frame info: a swap before it is on", sendSwap(off_ids, zero_dst, 1, 1), 0);
+    expect("frame info: nothing told while off", report() ? 1 : 0, 0);
+
+    const int spawned = g_thread_spawns;
+    expect("frame info: the values wanted", fbMethod(73, {3, 3}, 0, 0), 0);
+    expect("frame info: on", fbMethod(72, {0x1000, 0x2000, 3, 0}, 0, 0), 0);
+    expect("frame info: a thread carries the host's reports", g_thread_spawns, spawned + 1);
+    void* (*carry)(void*) = g_thread_body;
+    if (!carry) return 1;
+
+    // A swap the host does not show (the panel link carries it) is told of at once, at the
+    // last beat of a clock from mach time 0: the timer stays where it runs with no report.
+    const uint32_t first_ids[5] = {21, 7, 0, 0, 0};
+    expect("frame info: a swap the panel link carries", sendSwap(first_ids, zero_dst, 1, 101 * interval), 0);
+    expect("frame info: told of at once", report() ? 1 : 0, 1);
+    expect("frame info: the report's values and swap", words.size() == 4 && words[0] == 3 && words[1] == 21 ? 1 : 0, 1);
+    expect("frame info: at the last beat from time 0", words.size() == 4 && words[2] == 100 * interval ? 1 : 0, 1);
+    expect("frame info: what the swap asked for", words.size() == 4 && words[3] == 101 * interval ? 1 : 0, 1);
+
+    // Swaps the host's screen has shown are told of with the screen's times, each less the lead
+    // its compositor took the frame by: the beat falls where the compositor takes a frame.
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const uint64_t start_ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec) -
+                              2000000000ull;
+    auto ticks = [](uint64_t ns) { return ns * commpage::kTimebaseDenom / commpage::kTimebaseNumer; };
+    // `count` swaps from `swap` on, a refresh apart on the glass, each taken `lead_ns` before:
+    // how many were told of `off_ns` before their time on the glass (the clock is read twice to
+    // make a mach time of one of its own, so by up to the time between the two reads after).
+    uint32_t frame = 0;
+    auto shows = [&](uint32_t swap, uint32_t count, uint64_t lead_ns, uint64_t off_ns) {
+      for (uint32_t i = 0; i < count; ++i)
+        gpu::shown_swaps.push_back({swap + i, start_ns + (frame + i) * 16666667ull, lead_ns});
+      carry(nullptr);
+      int32_t right = 0;
+      for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t want = ticks(start_ns + (frame + i) * 16666667ull - off_ns);
+        right += report() && words.size() == 3 && words[0] == 1 && words[1] == swap + i && words[2] >= want &&
+                 words[2] - want < ticks(200000);
+      }
+      frame += count;
+      return right;
+    };
+    commpage::follows_clock = true;
+    expect("frame info: swaps the screen showed, at their times less the lead", shows(22, 15, 10000000, 10000000), 15);
+    // The lead wobbles with the compositor's wake: under a sixteenth of a refresh it is not
+    // followed, so the beat stays as steady as the panel's own times; past that it is.
+    expect("frame info: a lead that wobbles is not followed", shows(37, 15, 10500000, 10000000), 15);
+    expect("frame info: a lead that moved is, once most frames have it", shows(52, 7, 12000000, 10000000), 7);
+    expect("frame info: the frame it is followed at", shows(59, 1, 12000000, 12000000), 1);
+    expect("frame info: and from then on", shows(60, 7, 12000000, 12000000), 7);
+
+    // A time the lead would put after now is told as now (QuartzCore takes none yet to come),
+    // and no time goes back.
+    commpage::follows_clock = false;
+    commpage::now = ticks(start_ns + 10000000000ull);
+    gpu::shown_swaps = {{70, start_ns + 5000000000ull, 12000000}, {71, start_ns, 12000000}};
+    {
+      // The stub's clock stands still while the host's runs: 5 s after the start is yet to come.
+      carry(nullptr);
+      expect("frame info: no time yet to come", report() && words.size() == 3 && words[2] == commpage::now ? 1 : 0, 1);
+      expect("frame info: no time before the last", report() && words.size() == 3 && words[2] == commpage::now ? 1 : 0, 1);
+    }
+
+    // A swap whose time nothing tells keeps the beat the times before it set.
+    const uint64_t last = commpage::now;
+    gpu::shown_swaps = {{72, 0, 0}};
+    commpage::now = last + 3 * interval + 7;
+    carry(nullptr);
+    expect("frame info: a swap with no time, on the beat kept",
+           report() && words.size() == 3 && words[1] == 72 && words[2] == last + 3 * interval ? 1 : 0, 1);
+
+    // Off: nothing more is told.
+    expect("frame info: off", fbMethod(72, {0, 0, 3, 0}, 0, 0), 0);
+    const uint32_t last_ids[5] = {28, 7, 0, 0, 0};
+    expect("frame info: a swap after it is off", sendSwap(last_ids, zero_dst, 1, 1), 0);
+    expect("frame info: nothing told once off", report() ? 1 : 0, 0);
+    gpu::hosted = false;
+    commpage::now = 0;
+  }
+
   // IOPlatformExpertDevice matching & serial number exposure (libMobileGestalt / AboutSettings).
   auto checkStr = [&](const char* what, const std::string& got, const std::string& want) {
     if (got != want) {
@@ -2088,6 +2785,13 @@ int main() {
     return ret;
   };
   std::string recOol;
+  // A recursive lookup must still honor the starting service's attachment generation.
+  expect("recursive boot mouse identity", askRec(bootMouse, "IOService", "PhysicalDeviceUniqueID", &recOol), 0);
+  const hostlink::DeviceInfo replacement{123, 457, 1, "a291b422-6688-4b50-8ee1-86d1c05f498e", "New mouse"};
+  hostlink::deliver_input({.kind = hostlink::Input::kMouseDevice, .slot = 1, .device = &replacement, .source = 3});
+  expect("old mouse cannot read replacement identity",
+         askRec(bootMouse, "IOService", "PhysicalDeviceUniqueID", &recOol), kIOReturnNotFound);
+  test_match_during_replacement();
   expect("recursive downward IOPlatformSerialNumber",
          askRec(0, "IOService", "IOPlatformSerialNumber", &recOol), 0);
   checkStr("recursive IOPlatformSerialNumber value", recOol, "<string>F2LXJ0NN0D27</string>");
@@ -2121,126 +2825,94 @@ int main() {
   checkStr("restored default IOPlatformSerialNumber",
            propXml(pedNode, "IOPlatformSerialNumber"), "<string>F2LXJ0NN0D27</string>");
 
-  // Dynamic hardware keyboard hotplug (detached -> attach -> detach -> reattach with new entry ID).
+  // With a persisted per-installation device-identity under /private/var, IOKit exposes
+  // its serial, MLB, and UUID, while --serial still takes precedence and clearing restores
+  // the installation's persisted serial (not the legacy fallback).
   {
-    std::string matchKbXml;
-    putCStr(matchKbXml,
-            "<dict><key>IOProviderClass</key><string>IOHIDEventService</string>"
-            "<key>PrimaryUsagePage</key><integer>1</integer>"
-            "<key>PrimaryUsage</key><integer>6</integer></dict>");
-    const uint64_t initIter = ask_port(2804, mig::Kobj::kIoMain, 0, matchKbXml);
-    expect("keyboard hidden at boot when --hw-keyboard off",
-           ask_port(2802, mig::Kobj::kIoIterator, initIter) == ~0ull ? 1 : 0, 1);
+    mkdir((std::string(root) + "/private").c_str(), 0755);
+    mkdir((std::string(root) + "/private/var").c_str(), 0755);
+    bool created = false;
+    device_id::init(&created);
+    expect("device_id active after init with /private/var", device_id::active() && created ? 1 : 0, 1);
+    iokit::set_serial("");
+    const std::string wantSerialXml = std::string("<string>") + device_id::serial() + "</string>";
+    const std::string wantUuidXml = std::string("<string>") + device_id::uuid_str() + "</string>";
+    const std::string wantMlbBytes = std::string(device_id::mlb()) + std::string("\0", 1);
+    checkStr("persisted IOPlatformSerialNumber on IOPlatformExpertDevice",
+             propXml(pedNode, "IOPlatformSerialNumber"), wantSerialXml);
+    checkStr("persisted IOPlatformUUID on IOPlatformExpertDevice",
+             propXml(pedNode, "IOPlatformUUID"), wantUuidXml);
+    checkStr("persisted IOPlatformUUID on AppleARMPE",
+             propXml(armNode, "IOPlatformUUID"), wantUuidXml);
+    checkStr("persisted mlb-serial-number on IOPlatformExpertDevice",
+             propBytes(pedNode, "mlb-serial-number"), wantMlbBytes);
 
-    std::string notifReq;
-    putCStr(notifReq, "IOServiceFirstMatch");
-    putCStr(notifReq,
-            "<dict><key>IOProviderClass</key><string>IOHIDEventService</string>"
-            "<key>PrimaryUsagePage</key><integer>1</integer>"
-            "<key>PrimaryUsage</key><integer>6</integer></dict>");
-    put32(notifReq, 2);  // refCnt = 2
-    put64(notifReq, 0xCAFEBABE11223344ull);
-    put64(notifReq, 0x5566778899AABBCCull);
+    iokit::set_serial("C02OVERRIDE797");
+    checkStr("override still wins over device-identity",
+             propXml(pedNode, "IOPlatformSerialNumber"), "<string>C02OVERRIDE797</string>");
+    checkStr("override preserves persisted IOPlatformUUID",
+             propXml(pedNode, "IOPlatformUUID"), wantUuidXml);
+    iokit::set_serial("");
+    checkStr("clearing override restores persisted serial",
+             propXml(pedNode, "IOPlatformSerialNumber"), wantSerialXml);
 
-    mig::Request mrq{};
-    mrq.id = 2868;
-    mrq.nports = 1;
-    mrq.ports[0] = 0x222;
-    mrq.data = reinterpret_cast<const uint8_t*>(notifReq.data());
-    mrq.data_size = static_cast<uint32_t>(notifReq.size());
-    mig::ReplySpec mout;
-    expect("register keyboard IOServiceFirstMatch (2868)",
-           (iokit::serve(mig::Kobj::kIoMain, mrq, mout) && mout.ret == 0 && mout.reply_notifier != 0) ? 1 : 0,
-           1);
-    uint64_t matchIterId = ~0ull;
-    for (const auto& kv : g_match_iter_by_key)
-      if (kv.first == mout.reply_notifier) matchIterId = kv.second;
-    expect("initial matching iterator empty while detached",
-           (matchIterId != ~0ull && ask_port(2802, mig::Kobj::kIoIterator, matchIterId) == ~0ull) ? 1 : 0, 1);
+    // If an existing device-identity becomes unreadable after the registry was populated with
+    // the generated identity, preserve the file AND apply the same model-specific fallback
+    // across IOKit and BSD (gethostuuid) so IOPlatformUUID and serial still agree on both
+    // iPhone and macOS roots.
+    if (geteuid() != 0) {
+      auto fmtUuid = [](const uint8_t b[16]) {
+        char buf[37];
+        snprintf(buf, sizeof buf,
+                 "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                 b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                 b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+        return std::string("<string>") + buf + "</string>";
+      };
+      const std::string idPath = std::string(root) + "/private/var/db/idroid/device-identity";
+      expect("chmod 0000 device-identity", chmod(idPath.c_str(), 0000), 0);
+      device_id::init();
+      expect("unreadable device-identity sets read_failed and inactive",
+             !device_id::active() && device_id::read_failed() ? 1 : 0, 1);
 
-    g_recorded_notifies.clear();
-    hostlink::Input kbOn{};
-    kbOn.kind = hostlink::Input::kHardwareKeyboard;
-    kbOn.a = 1;
-    hostlink::deliver_input(kbOn);
+      // iPhone root fallback: IOKit matches literal iPhone UUID/serial and BSD gethostuuid bytes.
+      g_test_mac = false;
+      iokit::set_serial("");
+      const std::string iphoneUuidXml = "<string>6B0E3C9A-1D27-4F2A-9C11-D27A00000001</string>";
+      checkStr("unreadable iPhone IOPlatformExpertDevice UUID matches iPhone fallback",
+               propXml(pedNode, "IOPlatformUUID"), iphoneUuidXml);
+      checkStr("unreadable iPhone AppleARMPE UUID matches iPhone fallback",
+               propXml(armNode, "IOPlatformUUID"), iphoneUuidXml);
+      checkStr("unreadable iPhone BSD gethostuuid bytes match IOKit UUID",
+               fmtUuid(device_id::uuid_bytes(false)), iphoneUuidXml);
+      checkStr("unreadable iPhone serial matches iPhone fallback",
+               propXml(pedNode, "IOPlatformSerialNumber"), "<string>F2LXJ0NN0D27</string>");
 
-    expect("attach fires 1 matching notification (msgh_id=53, 72-byte body)",
-           (g_recorded_notifies.size() == 1 && g_recorded_notifies[0].match &&
-            g_recorded_notifies[0].key == mout.reply_notifier &&
-            g_recorded_notifies[0].msg_id == 53 &&
-            g_recorded_notifies[0].body.size() == 72) ? 1 : 0,
-           1);
-    uint32_t ntype = 0;
-    uint64_t nref0 = 0;
-    if (!g_recorded_notifies.empty() && g_recorded_notifies[0].body.size() >= 16) {
-      memcpy(&ntype, g_recorded_notifies[0].body.data() + 4, 4);
-      memcpy(&nref0, g_recorded_notifies[0].body.data() + 8, 8);
+      // Mac root fallback: IOKit matches literal Mac UUID/serial and BSD gethostuuid bytes.
+      g_test_mac = true;
+      iokit::set_serial("");
+      const std::string macUuidXml = "<string>6B0E3C9A-DAC0-4F2A-9C11-DAC000000001</string>";
+      checkStr("unreadable Mac IOPlatformExpertDevice UUID matches Mac fallback",
+               propXml(pedNode, "IOPlatformUUID"), macUuidXml);
+      checkStr("unreadable Mac AppleARMPE UUID matches Mac fallback",
+               propXml(armNode, "IOPlatformUUID"), macUuidXml);
+      checkStr("unreadable Mac BSD gethostuuid bytes match IOKit UUID",
+               fmtUuid(device_id::uuid_bytes(true)), macUuidXml);
+      checkStr("unreadable Mac serial matches Mac fallback",
+               propXml(pedNode, "IOPlatformSerialNumber"), "<string>C02MAC00IDRD</string>");
+      g_test_mac = false;
+
+      expect("restore 0644 device-identity", chmod(idPath.c_str(), 0644), 0);
+      device_id::init();
+      expect("readable device-identity restored active",
+             device_id::active() && !device_id::read_failed() ? 1 : 0, 1);
+      iokit::set_serial("");
+      checkStr("restored identity matches original IOPlatformUUID",
+               propXml(pedNode, "IOPlatformUUID"), wantUuidXml);
+      checkStr("restored identity matches original serial",
+               propXml(pedNode, "IOPlatformSerialNumber"), wantSerialXml);
     }
-    expect("matching notification type=101 (kIOServiceMatchedNotificationType)", static_cast<int32_t>(ntype), 101);
-    expect("matching notification preserves asyncRef[0]", nref0 == 0xCAFEBABE11223344ull ? 1 : 0, 1);
-
-    const uint64_t kbNode = ask_port(2802, mig::Kobj::kIoIterator, matchIterId);
-    expect("matching iterator yields keyboard node after attach", kbNode != ~0ull ? 1 : 0, 1);
-    std::string idPl1;
-    expect("read keyboard IORegistryEntryID #1", ask(2871, static_cast<uint32_t>(kbNode), "", &idPl1), 0);
-    uint64_t entryId1 = 0;
-    if (idPl1.size() >= 8) memcpy(&entryId1, idPl1.data(), 8);
-
-    std::string kbInterest;
-    putCStr(kbInterest, "IOGeneralInterest");
-    put32(kbInterest, 1);
-    put64(kbInterest, 0xDEADBEEF42424242ull);
-    mig::Request irq{};
-    irq.id = 2869;
-    irq.kobj_data = kbNode;
-    irq.nports = 1;
-    irq.ports[0] = 0x333;
-    irq.data = reinterpret_cast<const uint8_t*>(kbInterest.data());
-    irq.data_size = static_cast<uint32_t>(kbInterest.size());
-    mig::ReplySpec iout;
-    expect("register keyboard IOGeneralInterest (2869)",
-           (iokit::serve(mig::Kobj::kIoObject, irq, iout) && iout.ret == 0 && iout.reply_notifier != 0) ? 1 : 0,
-           1);
-
-    g_recorded_notifies.clear();
-    hostlink::Input kbOff{};
-    kbOff.kind = hostlink::Input::kHardwareKeyboard;
-    kbOff.a = 0;
-    hostlink::deliver_input(kbOff);
-
-    expect("detach fires kIOMessageServiceIsTerminated (msgh_id=53, 88-byte body)",
-           (g_recorded_notifies.size() == 1 && !g_recorded_notifies[0].match &&
-            g_recorded_notifies[0].key == iout.reply_notifier &&
-            g_recorded_notifies[0].msg_id == 53 &&
-            g_recorded_notifies[0].body.size() == 88) ? 1 : 0,
-           1);
-    uint32_t itype = 0, imsg = 0;
-    if (!g_recorded_notifies.empty() && g_recorded_notifies[0].body.size() >= 80) {
-      memcpy(&itype, g_recorded_notifies[0].body.data() + 4, 4);
-      memcpy(&imsg, g_recorded_notifies[0].body.data() + 72, 4);
-    }
-    expect("termination type=160 (kIOServiceMessageNotificationType)", static_cast<int32_t>(itype), 160);
-    expect("termination msg=0xe0000010 (kIOMessageServiceIsTerminated)",
-           imsg == 0xe0000010u ? 1 : 0, 1);
-
-    const uint64_t detIter = ask_port(2804, mig::Kobj::kIoMain, 0, matchKbXml);
-    expect("keyboard invisible after detach",
-           ask_port(2802, mig::Kobj::kIoIterator, detIter) == ~0ull ? 1 : 0, 1);
-    auto openDet = hid_request(2862, mig::Kobj::kIoObject, kbNode, 0x65737563);
-    expect("IOServiceOpen rejected while detached", openDet.ret, static_cast<int32_t>(0xe00002d9));
-
-    g_recorded_notifies.clear();
-    iokit::set_hardware_keyboard(true);
-    expect("reattach fires matching notification again",
-           (g_recorded_notifies.size() == 1 && g_recorded_notifies[0].match) ? 1 : 0, 1);
-    expect("reattach appends keyboard node to iterator",
-           ask_port(2802, mig::Kobj::kIoIterator, matchIterId) == kbNode ? 1 : 0, 1);
-    std::string idPl2;
-    expect("read keyboard IORegistryEntryID #2", ask(2871, static_cast<uint32_t>(kbNode), "", &idPl2), 0);
-    uint64_t entryId2 = 0;
-    if (idPl2.size() >= 8) memcpy(&entryId2, idPl2.data(), 8);
-    expect("reattach assigns fresh IORegistryEntryID", (entryId2 > entryId1) ? 1 : 0, 1);
-    iokit::set_hardware_keyboard(false);
+    device_id::reset_for_test();
   }
 
   // IOSurfaceRoot selector 0 surface_props() parsing of IOSurfacePlaneExtendedPixelsOn*.
@@ -2257,9 +2929,7 @@ int main() {
             ipc::kobject_of(surf_opened.ports[0], &surf_conn) != mig::Kobj::kNone) ? 0 : 1,
            0);
 
-    auto sendCreate = [&](const Val& dict) {
-      std::string inband("\xd3\x00\x00\x00", 4);
-      encode(dict, true, inband);
+    auto sendSerialized = [&](const std::string& inband) {
       std::string req;
       put32(req, 0);  // selector 0: create
       put32(req, 0);  // 0 input scalars
@@ -2273,6 +2943,11 @@ int main() {
       put64(req, 0);  // ool_addr
       put64(req, 0);  // ool_out
       return ask(2865, static_cast<uint32_t>(surf_conn), req, nullptr, mig::Kobj::kIoConnect);
+    };
+    auto sendCreate = [&](const Val& dict) {
+      std::string inband("\xd3\x00\x00\x00", 4);
+      encode(dict, true, inband);
+      return sendSerialized(inband);
     };
 
     iosurface::g_surface_create_calls = 0;
@@ -2472,8 +3147,23 @@ int main() {
     }
     expect("surface_props rejects negative/out-of-range extended pixel counts",
            all_bad_rejected && iosurface::g_surface_create_calls == calls_before ? 1 : 0, 1);
+
+    auto xml = [](const char* margin) {
+      return std::string("<dict><key>IOSurfaceWidth</key><real>64.0</real>"
+                         "<key>IOSurfacePlaneInfo</key><array><dict>"
+                         "<key>IOSurfacePlaneExtendedPixelsOnLeft</key>") + margin +
+             "</dict></array></dict>";
+    };
+    expect("XML real dimensions and margins parse like binary doubles",
+           !sendSerialized(xml("<real> 4.0 </real>")) && iosurface::g_last_surface_props.width == 64 &&
+               iosurface::g_last_surface_props.planes[0].ext_left == 4, 1);
+    expect("XML negative margin rejected", sendSerialized(xml("<real>-0.5</real>")), kIOReturnBadArgument);
+    expect("XML malformed real rejected", sendSerialized(xml("<real>4px</real>")), kIOReturnBadArgument);
+    expect("XML numeric string stays a string",
+           !sendSerialized(xml("<string>4.0</string>")) && !iosurface::g_last_surface_props.planes[0].ext_left, 1);
   }
 
+  test_scaler_host_fallbacks();
   test_package_service(root);
 
   std::string rm = std::string("rm -rf ") + root;

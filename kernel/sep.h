@@ -21,6 +21,7 @@ void init();
 
 // Deterministic seed injection for host unit tests (septest).
 void init_for_test(const uint8_t seed[64]);
+bool is_initialized();
 
 // Returns true for FairPlay / Absinthe / activation daemons whose SEP IOKit/sysctl/csops
 // accesses should be traced for virtual-SEP telemetry.

@@ -1741,6 +1741,10 @@ void init() {
        g_sep->uid_key[0], g_sep->uid_key[1], g_sep->uid_key[2], g_sep->uid_key[3]);
 }
 
+bool is_initialized() {
+  return (g_sep && g_sep->initialized) || g_local_fallback_sep.initialized;
+}
+
 bool is_traced_daemon(const char* exe_path) {
   const char* prog = prog_base(exe_path);
   return !strcmp(prog, "absd") || !strcmp(prog, "adid") ||
