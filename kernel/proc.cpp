@@ -1356,6 +1356,35 @@ bool should_shed_tier0(long total_kb, long avail_kb, long swap_total_kb, long sw
   return (swap_used_kb * 100 / total_kb) >= 25 || tier0_appex_count > 32;
 }
 
+ShedAction plan_runtime_shed(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
+                             int tier0_appex_count) {
+  if (total_kb <= 0) return {100, 100, false};
+  long pct = avail_kb * 100 / total_kb;
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  const ShedLevels levels = shed_levels(total_kb);
+  const bool raw_shed = should_shed_tier0(total_kb, avail_kb, swap_total_kb, swap_free_kb, tier0_appex_count);
+  // On 12-16+ GB Android tablets/phones, Linux page cache + ZRAM routinely holds
+  // MemAvailable around 10-12% (1.6-1.9 GB free) in normal steady state. Reporting
+  // g->mem_level < 12 exposes kVMPressureCritical (4) to runningboardd/PosterBoard
+  // (invalidating poster providers during fold/unfold) and triggers a 20-second
+  // widget + DockFolderViewService kill-respawn storm.
+  if (avail_kb >= 1350L * 1024) {
+    const long eff = std::max(pct, levels.interactive_pct);
+    if (tier0_appex_count <= 24) {
+      return {static_cast<int32_t>(std::max<long>(pct, 25)), eff, false};
+    }
+    const int32_t rep = static_cast<int32_t>(raw_shed ? 20 : std::max<long>(pct, 25));
+    return {rep, eff, raw_shed};
+  }
+  if (avail_kb >= 1050L * 1024) {
+    const long eff = std::max(pct, levels.interactive_pct);
+    const int32_t rep = static_cast<int32_t>(std::max<long>(raw_shed && pct >= 20 ? 20 : pct, 15));
+    return {rep, eff, raw_shed};
+  }
+  return {static_cast<int32_t>(raw_shed && pct >= 20 ? 20 : pct), pct, raw_shed};
+}
+
 namespace {
 
 void shed_under_pressure() {
@@ -1397,17 +1426,17 @@ void shed_under_pressure() {
   // on-demand ones whatever their number from 1.2 GB, and WebKit/daemons from 600 MB.
   const ShedLevels levels = shed_levels(total_kb);
   int early_appex = 0;
-  if (pct >= levels.ondemand_pct && pct < 35) {
+  if (pct < 35) {
     shm::Hold h(g->lock);
     for (const auto& p : g->procs) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
       if (is_early_shed_appex(p.path)) ++early_appex;
     }
   }
-  const bool shed_tier0 = should_shed_tier0(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
-  g->mem_level = static_cast<int32_t>(shed_tier0 && pct >= 20 ? 20 : pct);
-  if (!shed_tier0) return;
-  const bool severe = pct < levels.severe_pct;
+  const ShedAction act = plan_runtime_shed(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
+  g->mem_level = act.reported_level;
+  if (!act.shed) return;
+  const bool severe = act.effective_pct < levels.severe_pct;
 
   struct Victim {
     int32_t pid;
@@ -1421,7 +1450,7 @@ void shed_under_pressure() {
     shm::Hold h(g->lock);
     for (auto& p : g->procs) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
-      const int tier = shed_tier(p.path, pct, levels);
+      const int tier = shed_tier(p.path, act.effective_pct, levels);
       if (tier < 0) continue;
       victims[n].pid = p.pid;
       victims[n].host = p.host_pid;
@@ -1431,16 +1460,18 @@ void shed_under_pressure() {
     }
   }
   // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
-  // widget extension), so not the same path twice in 20 s: re-killing it each second is churn,
-  // not relief. Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
+  // widget extension), so not the same path twice in 20 s (120 s when trimming excess >24
+  // widgets with >= 1.35 GB available): re-killing it each second is churn, not relief.
+  // Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
   // and entries are recorded only after a successful kill.
   constexpr int kCooldownCap = 512;
-  constexpr int64_t kCooldownNs = 20000000000LL;
+  const bool gentle_trim = !severe && avail_kb >= 1350L * 1024;
+  const int64_t kCooldownNs = gentle_trim ? 120000000000LL : 20000000000LL;
   static struct {
     uint64_t hash;
     int64_t at_ns;
   } shed[kCooldownCap];
-  const int budget = severe ? 16 : 8;
+  const int budget = severe ? 16 : (gentle_trim ? std::min(4, std::max(1, early_appex - 24)) : 8);
   int killed = 0;
   for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
     for (int i = 0; i < n && killed < budget; ++i) {

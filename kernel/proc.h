@@ -140,6 +140,13 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels);
 // and the current live early-shed .appex count (accounts for Android ZRAM swap pressure).
 bool should_shed_tier0(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
                        int tier0_appex_count);
+struct ShedAction {
+  int32_t reported_level;
+  long effective_pct;
+  bool shed;
+};
+ShedAction plan_runtime_shed(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
+                             int tier0_appex_count);
 // Finds children of this process that died without saying so (see proc.cpp). Returns
 // whether it has children that run.
 bool poll_children();

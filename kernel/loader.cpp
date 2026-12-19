@@ -979,8 +979,20 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
       uint32_t n = be32(fat + 4), entsize = wide ? 32 : 20;
       std::vector<uint8_t> arch(entsize);
       bool found = false;
-      // Universal Mac binaries can carry both arm64 and arm64e. Keep the first
-      // usable arm64 slice as a fallback while looking for the native arm64e one.
+      int best_rank = -1;
+      // Universal binaries can carry multiple ARM64 slices (arm64, arm64e, arm64e.x1).
+      // Rank slices by architecture grade (12 > 3 > 2 > 1 > 0 on Duo; 2 > 1 > 0 otherwise)
+      // while keeping any valid 0x0100000C slice as a fallback.
+      const bool duo = identity::duo();
+      auto slice_rank = [duo](uint32_t sub) -> int {
+        if (duo && sub == 12) return 5;
+        if (duo && sub == 3) return 4;
+        if (sub == 2) return 3;
+        if (sub == 1) return 2;
+        if (sub == 0) return 1;
+        return 0;
+      };
+      const int top_rank = duo ? 5 : 3;
       const uint64_t file_size = limit;
       for (uint32_t i = 0; i < n; ++i) {
         if (pread(fd, arch.data(), entsize, 8 + static_cast<off_t>(i) * entsize) !=
@@ -990,12 +1002,13 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
         uint64_t off = wide ? be64(arch.data() + 8) : be32(arch.data() + 8);
         uint64_t size = wide ? be64(arch.data() + 16) : be32(arch.data() + 12);
         const uint32_t sub = be32(arch.data() + 4) & 0x00ffffffu;
-        bool arm64e = (sub == 2 || sub == 12);
-        if ((!found || arm64e) && off <= file_size && size <= file_size - off) {
+        const int rank = slice_rank(sub);
+        if ((!found || rank > best_rank) && off <= file_size && size <= file_size - off) {
           base = off;
           limit = size;
           found = true;
-          if (arm64e || !identity::mac()) break;
+          best_rank = rank;
+          if (rank == top_rank) break;
         }
       }
       if (!found) { close(fd); return 8; }

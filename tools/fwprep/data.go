@@ -283,12 +283,45 @@ func clearLaunchServicesCaches(root string) {
 	patterns := []string{
 		filepath.Join(root, "private/var/mobile/Containers/Data/InternalDaemon/*/Library/Caches/*.csstore"),
 		filepath.Join(root, "private/var/containers/Data/System/*/Library/Caches/*.csstore"),
+		filepath.Join(root, "private/var/mobile/Library/Caches/*.csstore"),
 	}
 	for _, pat := range patterns {
 		matches, _ := filepath.Glob(pat)
 		for _, m := range matches {
 			_ = os.Remove(m)
 		}
+	}
+}
+
+// migrateDuoLaunchServicesCache purges LaunchServices .csstore caches once on iPhone Duo
+// (arm64e_x1 / iPhone19,4) roots that booted before kern.grade_cputype graded subtype 12,
+// where lsd cached system and user apps as architecture-incompatible.
+func migrateDuoLaunchServicesCache(root string) {
+	isDuo := false
+	for _, rel := range []string{
+		filepath.Join("private/preboot/Cryptexes/OS", iosCacheDir, "dyld_shared_cache_arm64e_x1"),
+		filepath.Join(iosCacheDir, "dyld_shared_cache_arm64e_x1"),
+	} {
+		if _, err := os.Lstat(filepath.Join(root, rel)); err == nil {
+			isDuo = true
+			break
+		}
+	}
+	if !isDuo {
+		if b, err := os.ReadFile(filepath.Join(root, "guest/identity")); err == nil && bytes.Contains(b, []byte("iPhone19,4")) {
+			isDuo = true
+		}
+	}
+	if !isDuo {
+		return
+	}
+	stamp := filepath.Join(root, "private/var/db/.idroid-duo-arm64e-x1-csstore")
+	if _, err := os.Lstat(stamp); err == nil {
+		return
+	}
+	clearLaunchServicesCaches(root)
+	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err == nil {
+		_ = os.WriteFile(stamp, []byte("1\n"), 0o644)
 	}
 }
 

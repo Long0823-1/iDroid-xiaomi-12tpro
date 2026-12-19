@@ -87,6 +87,26 @@ bool is_duo_folded() {
   return g_panel_state && g_panel_state->duo_folded.load(std::memory_order_acquire);
 }
 
+// On iPhone Duo (iPhone19,4 / V68AP), the IMU and AOP orientation sensor live in the Cover
+// (disp0) housing. Unfolding 180 degrees around the vertical Y hinge flips the sensor X and
+// Z axes relative to the Inner display (dispsec), swapping LandscapeLeft (3) <->
+// LandscapeRight (4) and FaceUp (5) <-> FaceDown (6) while leaving Portrait (1) and
+// PortraitUpsideDown (2) upright.
+bool is_duo_unfolded() {
+  return identity::duo() && !is_duo_folded();
+}
+
+uint32_t duo_orient_for_fold(uint32_t orient) {
+  if (!is_duo_unfolded()) return orient;
+  switch (orient) {
+    case 3: return 4;
+    case 4: return 3;
+    case 5: return 6;
+    case 6: return 5;
+    default: return orient;
+  }
+}
+
 uint32_t active_duo_pipe() {
   const uint32_t want = is_duo_folded() ? 0u : 1u;
   if (g_panel_state) {
@@ -2574,8 +2594,15 @@ class Composer {
       pid_ = getpid();
       for (Target& t : targets_) t = {};
     }
+    uint32_t panel_w = 0, panel_h = 0, panel_ppi = 0;
+    active_panel_geometry(&panel_w, &panel_h, &panel_ppi);
+    if (!panel_w || !panel_h) { panel_w = kPanelWidth; panel_h = kPanelHeight; }
     Target& t = targets_[next_];
-    if (!t.id && !make(&t)) return swap.surface;
+    if (t.id && (t.p.width != panel_w || t.p.height != panel_h)) {
+      iosurface::unhold(t.id);
+      t = {};
+    }
+    if (!t.id && !make(&t, panel_w, panel_h)) return swap.surface;
     next_ = (next_ + 1) % kTargets;
     iosurface::cpu_writes(t.id);
     bool first = true;
@@ -2632,9 +2659,9 @@ class Composer {
     }
   }
 
-  static bool make(Target* t) {
+  static bool make(Target* t, uint32_t panel_w, uint32_t panel_h) {
     iosurface::Props p{};
-    p.width = kPanelWidth, p.height = kPanelHeight;
+    p.width = panel_w, p.height = panel_h;
     p.pixel_format = 0x42475241;  // 'BGRA'
     p.bytes_per_element = 4, p.element_width = 1, p.element_height = 1;
     std::vector<uint64_t> out;
@@ -2829,6 +2856,10 @@ uint64_t swap_event_name(uint32_t port) {
 }
 
 void swap_end(Swap swap) {
+  if (swap.duo_multi && swap.pipe_idx != active_duo_pipe() && is_eventless_swap(swap)) {
+    if (swap.held) iosurface::unhold(swap.surface);
+    return;
+  }
   std::unique_lock<std::mutex> hold(g_swaps_lock);
   if (g_swaps_pid != getpid()) {
     // No thread of this process shows swaps (yet, or it was a fork's parent's).
@@ -2896,8 +2927,12 @@ uint32_t g_cursor_hash_w = 0;
 uint32_t g_cursor_hash_h = 0;
 
 void update_cursor_layer(const std::string& inband, uint32_t sid) {
-  const uint32_t panel_w = static_cast<uint32_t>(kPanelWidth);
-  const uint32_t panel_h = static_cast<uint32_t>(kPanelHeight);
+  uint32_t panel_w = 0, panel_h = 0, panel_ppi = 0;
+  active_panel_geometry(&panel_w, &panel_h, &panel_ppi);
+  if (!panel_w || !panel_h) {
+    panel_w = static_cast<uint32_t>(kPanelWidth);
+    panel_h = static_cast<uint32_t>(kPanelHeight);
+  }
   int32_t dst[4] = {};
   const size_t delta = (inband.size() >= 0x830) ? 0x40 : 0;
   if (inband.size() >= 0x11c + delta + sizeof dst)
@@ -3525,6 +3560,10 @@ static_assert(sizeof(HidMotionEventData) == 40);
 // gives its clients radians), 21 compass (µT); x, y, z on the device's axes as iOS has them.
 void motion_from_host(HidService& d, uint32_t type, double x, double y, double z, uint64_t time_ns) {
   static uint32_t sequence;
+  if (is_duo_unfolded()) {
+    x = -x;
+    z = -z;
+  }
   struct {
     HidEventHeader h;
     HidMotionEventData e;
@@ -3556,6 +3595,7 @@ static_assert(sizeof(HidOrientationEventData) == 36);
 // whose time is not after the last one's. Each event of a queue entry has its own header.
 void orientation_from_host(HidService& d, uint32_t orientation, uint64_t time_ns) {
   if (orientation < 1 || orientation > 6) return;
+  orientation = duo_orient_for_fold(orientation);
   struct {
     HidEventHeader h;
     HidOrientationEventData e;
@@ -3689,9 +3729,23 @@ void device_motion_from_host(int node, const float* m, uint64_t time_ns) {
   e.length = sizeof e.report;
   e.report.version = 3;
   e.report.status_high = 1;  // the attitude is known
-  memcpy(e.report.attitude, m, 16);
-  memcpy(e.report.rotation_rate, m + 4, 12);
-  memcpy(e.report.user_acceleration, m + 7, 12);
+  float dm[10];
+  memcpy(dm, m, sizeof dm);
+  if (is_duo_unfolded()) {
+    // Post-multiply attitude quaternion [x, y, z, w] by q_y(180 deg) = (0, 1, 0, 0).
+    const float qx = dm[0], qy = dm[1], qz = dm[2], qw = dm[3];
+    dm[0] = -qz;
+    dm[1] = qw;
+    dm[2] = qx;
+    dm[3] = -qy;
+    dm[4] = -dm[4];
+    dm[6] = -dm[6];
+    dm[7] = -dm[7];
+    dm[9] = -dm[9];
+  }
+  memcpy(e.report.attitude, dm, 16);
+  memcpy(e.report.rotation_rate, dm + 4, 12);
+  memcpy(e.report.user_acceleration, dm + 7, 12);
   {
     shm::Hold hold(g_latest_motion->lock);
     g_latest_motion->time_ns = time_ns ? time_ns : now_ns();
@@ -4276,6 +4330,14 @@ void input_from_host(const hostlink::Input& in) {
       if (HidService* h = hid_service_for(kUsagePageSensor, kUsageHinge)) {
         hinge_angle_from_host(*h, angle, state, in.time_ns);
       }
+      if (folded != prev_folded && g_buttons) {
+        if (HidService* od = hid_service_for(kUsagePageSensor, kUsageDeviceOrientation)) {
+          uint32_t cur = g_buttons->display_orientation.load(std::memory_order_acquire);
+          if (cur < 1 || cur > 4) cur = g_buttons->orientation.load(std::memory_order_acquire);
+          if (cur >= 1 && cur <= 6 && od->queue && od->notify_port)
+            orientation_from_host(*od, cur, in.time_ns);
+        }
+      }
     }
   } else if (in.kind == hostlink::Input::kKey && in.a == (kUsagePageTelephony << 16 | kUsageRinger)) {
     // Only emit a HID transition when the switch actually moves: PanelLink sends the
@@ -4464,6 +4526,14 @@ void* deliver_hinge_updates(void*) {
     std::lock_guard<std::mutex> hold(g_hid_lock);
     if (auto* h = hid_service_for(kUsagePageSensor, kUsageHinge)) {
       if (h->queue && h->notify_port) hinge_angle_from_host(*h, angle, state, 0);
+    }
+    if (g_buttons) {
+      if (auto* od = hid_service_for(kUsagePageSensor, kUsageDeviceOrientation)) {
+        uint32_t cur = g_buttons->display_orientation.load(std::memory_order_acquire);
+        if (cur < 1 || cur > 4) cur = g_buttons->orientation.load(std::memory_order_acquire);
+        if (cur >= 1 && cur <= 6 && od->queue && od->notify_port)
+          orientation_from_host(*od, cur, 0);
+      }
     }
   }
 }
@@ -5584,6 +5654,22 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           // on screen instead of submitting another present for it. Keep the existing
           // surface selection for other masks, including requests without a mask.
           const bool cursor_only = active_mask == kCursorLayer;
+          if (duo && pipe_idx != active_duo_pipe()) {
+            bool has_events = false;
+            if (inband.size() >= 0x2d0 + delta) {
+              for (int slot = 0; slot < 5 && !has_events; ++slot) {
+                uint32_t p0 = 0, p1 = 0;
+                memcpy(&p0, inband.data() + 0x2a8 + delta + 4 * slot, 4);
+                memcpy(&p1, inband.data() + 0x2bc + delta + 4 * slot, 4);
+                if (swap_event_name(p0) || swap_event_name(p1)) has_events = true;
+              }
+            }
+            if (!has_events) {
+              oscal.assign(scalar_out, 0);
+              method_reply(obytes.data(), inband_out, oscal);
+              return true;
+            }
+          }
           Swap swap;
           swap.id = ids[0];
           swap.pipe_idx = pipe_idx;
@@ -5755,7 +5841,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               if (disp >= 2 && disp <= 4) cur_orient = disp;
             }
             if (cur_orient < 1 || cur_orient > 6) cur_orient = 1;
-            oq.e.usage = 100 + cur_orient;
+            oq.e.usage = 100 + duo_orient_for_fold(cur_orient);
             if (ool_addr && ool_out) {
               if (ool_out < sizeof oq || !vm::range_in_guest(ool_addr, sizeof oq)) { out.ret = kIOReturnBadArgument; return true; }
               memcpy(reinterpret_cast<void*>(ool_addr), &oq, sizeof oq);

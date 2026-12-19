@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Host test of sysctl.name2oid reply handling (kernel/sysctl_reply.h): verifies size
-// probing (oldp == 0), NULL oldlenp handling, ENOMEM on undersized buffers, EFAULT on
-// invalid guest pointers, and valid 1-word / 2-word / 5-word OID copies.
+// Host test of sysctl.name2oid and kern.grade_cputype reply handling
+// (kernel/sysctl_reply.h): verifies size probing (oldp == 0), NULL oldlenp
+// handling, ENOMEM on undersized buffers, EFAULT on invalid guest pointers,
+// valid 1-word / 2-word / 5-word OID copies, and ARM64 / arm64e.x1 CPU subtype
+// grading for LaunchServices and libdyld.
 //   scripts/test-host.sh
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +15,8 @@
 namespace {
 
 namespace d = idroid::darwin;
+using idroid::trap::sysctl_detail::grade_arm64_cputype;
+using idroid::trap::sysctl_detail::handle_grade_cputype;
 using idroid::trap::sysctl_detail::write_oid_reply;
 
 int failures = 0;
@@ -29,6 +33,7 @@ void check(bool ok, const char* what) {
 struct GuestMem {
   int oid_buf[8]{};
   uint64_t len_buf = 0;
+  uint32_t new_buf[2]{};
   bool fail_copy_in = false;
   bool fail_copy_out_len = false;
   bool fail_copy_out_oid = false;
@@ -36,15 +41,23 @@ struct GuestMem {
 
 constexpr uint64_t kOidAddr = 0x10000;
 constexpr uint64_t kLenAddr = 0x20000;
+constexpr uint64_t kNewAddr = 0x30000;
 
 }  // namespace
 
 int main() {
   auto make_copy_in = [](GuestMem* m) {
     return [m](void* dst, uint64_t src, size_t n) -> bool {
-      if (m->fail_copy_in || src != kLenAddr || n != sizeof(uint64_t)) return false;
-      memcpy(dst, &m->len_buf, n);
-      return true;
+      if (m->fail_copy_in) return false;
+      if (src == kLenAddr && n == sizeof(uint64_t)) {
+        memcpy(dst, &m->len_buf, n);
+        return true;
+      }
+      if (src == kNewAddr && n == sizeof(m->new_buf)) {
+        memcpy(dst, m->new_buf, n);
+        return true;
+      }
+      return false;
     };
   };
   auto make_copy_out = [](GuestMem* m) {
@@ -129,6 +142,34 @@ int main() {
     check(e == 0, "valid 5-word OID returns 0");
     check(m.len_buf == sizeof oid, "valid 5-word OID updates *oldlenp");
     check(memcmp(m.oid_buf, oid, sizeof oid) == 0, "valid 5-word OID bytes match");
+  }
+
+  // 7. kern.grade_cputype grading order for standard arm64e vs iPhone Duo (arm64e.x1).
+  {
+    constexpr uint32_t kArm64 = 0x0100000Cu;
+    constexpr uint32_t kX86_64 = 0x01000007u;
+    check(grade_arm64_cputype(kX86_64, 3, true) == 0, "x86_64 graded 0");
+    check(grade_arm64_cputype(kArm64, 12, false) == 0, "arm64e.x1 rejected on non-Duo");
+    check(grade_arm64_cputype(kArm64, 0x8000000cu, true) > grade_arm64_cputype(kArm64, 0x80000002u, true),
+          "arm64e.x1 with ptrauth ABI bits outranks arm64e on Duo");
+    check(grade_arm64_cputype(kArm64, 2, true) > grade_arm64_cputype(kArm64, 1, true) &&
+              grade_arm64_cputype(kArm64, 1, true) > grade_arm64_cputype(kArm64, 0, true) &&
+              grade_arm64_cputype(kArm64, 0, true) > 0,
+          "arm64e > arm64v8 > arm64 > 0 on Duo");
+
+    GuestMem m;
+    m.len_buf = 4;
+    m.new_buf[0] = kArm64;
+    m.new_buf[1] = 0x8000000cu;
+    int e = handle_grade_cputype(kOidAddr, kLenAddr, kNewAddr, 8, true, make_copy_in(&m), make_copy_out(&m));
+    check(e == 0 && m.len_buf == 4 && m.oid_buf[0] == 5,
+          "handle_grade_cputype writes grade=5 for Duo arm64e.x1");
+
+    check(handle_grade_cputype(kOidAddr, kLenAddr, kNewAddr, 4, true, make_copy_in(&m), make_copy_out(&m)) ==
+              d::EINVAL_,
+          "handle_grade_cputype rejects short newlen < 8 with EINVAL");
+    check(handle_grade_cputype(0, kLenAddr, 0, 0, true, make_copy_in(&m), make_copy_out(&m)) == 0 && m.len_buf == 4,
+          "handle_grade_cputype size probe without newp writes 4");
   }
 
   if (failures) return 1;

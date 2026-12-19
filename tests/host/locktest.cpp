@@ -674,6 +674,30 @@ int main() {
     printf("should_shed_tier0(35%% avail): FAILED (expected false)\n");
     failures++;
   }
+  // Byte-backed runtime memorystatus & jetsam gating on 16 GB Android tablets:
+  {
+    // 1.85 GB free of 15.8 GB (11%) with 8 Home Screen widgets: Normal level (>= 25), no shed.
+    const proc::ShedAction steady = proc::plan_runtime_shed(15811252, 1850000, 16777212, 8000000, 8);
+    if (steady.shed || steady.reported_level < 25 || steady.effective_pct < 12) {
+      printf("plan_runtime_shed(16 GB, 1.85 GB avail, 8 appex): FAILED (shed=%d lvl=%d eff=%ld)\n",
+             steady.shed ? 1 : 0, steady.reported_level, steady.effective_pct);
+      failures++;
+    }
+    // 1.85 GB free with 33 piled-up widgets: trims excess widgets at Warning (20), keeps interactive >= 12.
+    const proc::ShedAction excess = proc::plan_runtime_shed(15811252, 1850000, 16777212, 8000000, 33);
+    if (!excess.shed || excess.reported_level != 20 || excess.effective_pct < 12) {
+      printf("plan_runtime_shed(16 GB, 1.85 GB avail, 33 appex): FAILED (shed=%d lvl=%d eff=%ld)\n",
+             excess.shed ? 1 : 0, excess.reported_level, excess.effective_pct);
+      failures++;
+    }
+    // Genuinely low RAM (< 900 MB free): enters full pressure shedding.
+    const proc::ShedAction tight = proc::plan_runtime_shed(15811252, 850000, 16777212, 2000000, 4);
+    if (!tight.shed || tight.reported_level >= 12 || tight.effective_pct >= 6) {
+      printf("plan_runtime_shed(16 GB, 850 MB avail): FAILED (shed=%d lvl=%d eff=%ld)\n",
+             tight.shed ? 1 : 0, tight.reported_level, tight.effective_pct);
+      failures++;
+    }
+  }
 
   // 6. Two SpringBoard startup crashes with tweaks enter Safe Mode and write safe-mode.txt;
   //    removing the offending tweak and issuing Sileo's SIGKILL respring (which kills the
