@@ -8,6 +8,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/blacktop/go-plist"
+	"golang.org/x/sys/unix"
 )
 
 // prepareData makes what the restore process makes on a device and the firmware image does
@@ -22,13 +25,17 @@ import (
 // a root that has booted (scripts/prepare-data.sh runs it before every boot from a
 // computer): what the system has made since is kept, except where it says otherwise.
 // lockscreen leaves the phone's lock screen as the firmware has it.
-func prepareData(root, ikernel string, lockscreen bool) error {
+func prepareData(root, ikernel string, lockscreen bool, islandFill string) error {
 	v := filepath.Join(root, "private/var")
+	devID, err := ensureDeviceIdentity(root)
+	if err != nil {
+		return fmt.Errorf("device identity: %w", err)
+	}
 	// The xART gigalocker SEP makes at restore, named after the platform UUID (gethostuuid).
 	if err := os.MkdirAll(filepath.Join(root, "private/xarts"), 0o755); err != nil {
 		return err
 	}
-	if err := touch(filepath.Join(root, "private/xarts/6B0E3C9A-1D27-4F2A-9C11-D27A00000001.gl")); err != nil {
+	if err := touch(filepath.Join(root, "private/xarts", devID.UUID+".gl")); err != nil {
 		return err
 	}
 	for _, d := range []string{"tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
@@ -93,14 +100,16 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := os.MkdirAll(managed, 0o755); err != nil {
 		return err
 	}
-	// The glass clock can disappear when Notification Centre settles, even with
-	// software rendering. Use SpringBoard's plain time style on both surfaces.
-	prefs := map[string]any{"SBDisallowGlassTime": true}
-	if !lockscreen {
-		prefs["SBDontLockEver"] = true
-	}
-	if err := writePlist(filepath.Join(managed, "com.apple.springboard.plist"), prefs); err != nil {
-		return err
+	if islandFill == "keep" {
+		if _, err := os.Lstat(filepath.Join(root, springBoardManagedRelPath)); !os.IsNotExist(err) {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "fwprep: cannot stat SpringBoard managed preferences: %v\n", err)
+			}
+		} else if err := syncSpringBoardManagedPrefs(root, true, lockscreen, false); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot update SpringBoard managed preferences: %v\n", err)
+		}
+	} else if err := syncSpringBoardManagedPrefs(root, true, lockscreen, islandFill == "yes" && !isWatch(root)); err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot update SpringBoard managed preferences: %v\n", err)
 	}
 	// An 8-bit framebuffer (BGRA). The firmware's display has extended colour
 	// (HasExtendedColorDisplay), so without this Core Animation composites into a deep one,
@@ -113,7 +122,10 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 		return err
 	}
 	if err := stageSystemApps(root); err != nil {
-		return err
+		if !errors.Is(err, errLaunchIndex) {
+			return err
+		}
+		fmt.Fprintln(os.Stderr, "fwprep: LaunchServices index unavailable, deferring legacy app migration")
 	}
 	if err := markMigrated(root, v); err != nil {
 		return err
@@ -220,11 +232,7 @@ func hasAppBundle(dir string) bool {
 	return false
 }
 
-func stageIntoBundleContainer(src, bundlesDir string, existing map[string]string, replace bool) error {
-	bundleID, err := appBundleID(src)
-	if err != nil {
-		return fmt.Errorf("read %s Info.plist: %w", filepath.Base(src), err)
-	}
+func stageIntoBundleContainer(src, bundlesDir, bundleID string, existing map[string]string, replace bool) error {
 	name := filepath.Base(src)
 	if dir, ok := existing[bundleID]; ok {
 		if !replace && hasAppBundle(dir) {
@@ -279,18 +287,61 @@ func stageIntoBundleContainer(src, bundlesDir string, existing map[string]string
 	return nil
 }
 
-func clearLaunchServicesCaches(root string) {
-	patterns := []string{
-		filepath.Join(root, "private/var/mobile/Containers/Data/InternalDaemon/*/Library/Caches/*.csstore"),
-		filepath.Join(root, "private/var/containers/Data/System/*/Library/Caches/*.csstore"),
-		filepath.Join(root, "private/var/mobile/Library/Caches/*.csstore"),
+var errLaunchIndex = errors.New("invalidate LaunchServices caches")
+
+func clearLaunchServicesCaches(root string) error {
+	guest, err := os.OpenRoot(root)
+	if err != nil {
+		return err
 	}
-	for _, pat := range patterns {
-		matches, _ := filepath.Glob(pat)
-		for _, m := range matches {
-			_ = os.Remove(m)
+	defer guest.Close()
+	tree := guest.FS()
+	for _, parent := range []string{
+		"private/var/mobile/Containers/Data/InternalDaemon",
+		"private/var/containers/Data/InternalDaemon",
+		"private/var/containers/Data/System",
+	} {
+		dirs, err := fs.ReadDir(tree, parent)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		for _, dir := range dirs {
+			if !dir.IsDir() {
+				continue
+			}
+			cache := parent + "/" + dir.Name() + "/Library/Caches"
+			files, err := fs.ReadDir(tree, cache)
+			if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			for _, file := range files {
+				name := strings.TrimPrefix(file.Name(), "SystemDataOnly-")
+				if !file.Type().IsRegular() || !strings.HasPrefix(name, "com.apple.LaunchServices-") ||
+					!strings.HasSuffix(name, ".csstore") {
+					continue
+				}
+				if err := guest.Remove(cache + "/" + file.Name()); err != nil && !os.IsNotExist(err) {
+					return err
+				}
+			}
 		}
 	}
+	const mobileCache = "private/var/mobile/Library/Caches"
+	if files, err := fs.ReadDir(tree, mobileCache); err == nil {
+		for _, file := range files {
+			name := strings.TrimPrefix(file.Name(), "SystemDataOnly-")
+			if !file.Type().IsRegular() || !strings.HasPrefix(name, "com.apple.LaunchServices-") ||
+				!strings.HasSuffix(name, ".csstore") {
+				continue
+			}
+			if err := guest.Remove(mobileCache + "/" + file.Name()); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 // migrateDuoLaunchServicesCache purges LaunchServices .csstore caches once on iPhone Duo
@@ -319,7 +370,7 @@ func migrateDuoLaunchServicesCache(root string) {
 	if _, err := os.Lstat(stamp); err == nil {
 		return
 	}
-	clearLaunchServicesCaches(root)
+	_ = clearLaunchServicesCaches(root)
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err == nil {
 		_ = os.WriteFile(stamp, []byte("1\n"), 0o644)
 	}
@@ -346,11 +397,28 @@ func stageSystemApps(root string) error {
 	placeholders := filepath.Join(root, "System/Library/AppPlaceholders")
 
 	var existing map[string]string
-	loadExisting := func() map[string]string {
+	var indexErr error
+	indexChecked := false
+	stage := func(src string, replace bool) error {
+		bundleID, err := appBundleID(src)
+		if err != nil {
+			return fmt.Errorf("read %s Info.plist: %w", filepath.Base(src), err)
+		}
+		// Invalidate once before the first legacy path disappears. If blocked,
+		// still check each remaining Info.plist but move no legacy bundles.
+		if !replace && !indexChecked {
+			if err := clearLaunchServicesCaches(root); err != nil {
+				indexErr = fmt.Errorf("%w: %w", errLaunchIndex, err)
+			}
+			indexChecked = true
+		}
+		if indexErr != nil {
+			return nil
+		}
 		if existing == nil {
 			existing = existingBundleContainers(bundles)
 		}
-		return existing
+		return stageIntoBundleContainer(src, bundles, bundleID, existing, replace)
 	}
 
 	if entries, err := os.ReadDir(staged); err == nil {
@@ -365,7 +433,7 @@ func stageSystemApps(root string) error {
 				}
 				continue
 			}
-			if err := stageIntoBundleContainer(src, bundles, loadExisting(), true); err != nil {
+			if err := stage(src, true); err != nil {
 				return err
 			}
 		}
@@ -382,12 +450,6 @@ func stageSystemApps(root string) error {
 		}
 	}
 
-	migratedFromApps := false
-	defer func() {
-		if migratedFromApps {
-			clearLaunchServicesCaches(root)
-		}
-	}()
 	if entries, err := os.ReadDir(placeholders); err == nil {
 		for _, e := range entries {
 			name := e.Name()
@@ -398,15 +460,14 @@ func stageSystemApps(root string) error {
 			if fi, err := os.Lstat(src); err != nil || !fi.IsDir() {
 				continue
 			}
-			if err := stageIntoBundleContainer(src, bundles, loadExisting(), false); err != nil {
+			if err := stage(src, false); err != nil {
 				return err
 			}
-			migratedFromApps = true
 		}
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	return nil
+	return indexErr
 }
 
 // markMigrated records the current firmware build as already migrated when no migration
@@ -589,13 +650,158 @@ func clearSetAside(root string) {
 	}
 }
 
+const (
+	springBoardManagedRelPath = "private/var/Managed Preferences/mobile/com.apple.springboard.plist"
+	islandFillKey             = "SBAlwaysRenderSystemApertureFillOnGPU"
+)
+
+var guestMetaXattrs = [...]string{"user.idroid.mode", "user.idroid.owner"}
+
+func readGuestMetaXattrs(fd int) map[string][]byte {
+	var saved map[string][]byte
+	var buf [64]byte
+	for _, name := range guestMetaXattrs {
+		n, err := unix.Fgetxattr(fd, name, buf[:])
+		if err != nil || n <= 0 {
+			continue
+		}
+		if saved == nil {
+			saved = make(map[string][]byte, len(guestMetaXattrs))
+		}
+		saved[name] = append([]byte(nil), buf[:n]...)
+	}
+	return saved
+}
+
+// syncSpringBoardIslandFill updates SBAlwaysRenderSystemApertureFillOnGPU for `fwprep job`.
+func syncSpringBoardIslandFill(root string, fill bool) error {
+	return syncSpringBoardManagedPrefs(root, false, false, fill)
+}
+
+// syncSpringBoardManagedPrefs updates SpringBoard's managed preferences in place,
+// preserving unrelated keys, plist format, host mode, and guest xattrs (user.idroid.mode,
+// user.idroid.owner). When setLockscreen is true (fwprep data), SBDontLockEver tracks
+// !lockscreen and an empty resulting plist is removed. When setLockscreen is false
+// (fwprep job), missing, empty, or 1-key files left by an earlier build that overwrote
+// this plist recover SBDontLockEver so existing app roots do not stay on the Lock Screen.
+// Corrupt, symlinked, or non-dictionary files are left untouched and reported.
+func syncSpringBoardManagedPrefs(root string, setLockscreen, lockscreen, fill bool) error {
+	path := filepath.Join(root, springBoardManagedRelPath)
+	info, err := os.Lstat(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+		doc := map[string]any{}
+		if !setLockscreen || !lockscreen {
+			doc["SBDontLockEver"] = true
+		}
+		if fill {
+			doc[islandFillKey] = true
+		}
+		if len(doc) == 0 {
+			return nil
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return err
+		}
+		data, err := plist.Marshal(doc, plist.BinaryFormat)
+		if err != nil {
+			return err
+		}
+		return writeFileAtomicMode(path, data, 0o644)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s: not a regular file", springBoardManagedRelPath)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return err
+	}
+	if !finfo.Mode().IsRegular() {
+		f.Close()
+		return fmt.Errorf("%s: not a regular file", springBoardManagedRelPath)
+	}
+	xattrs := readGuestMetaXattrs(int(f.Fd()))
+	raw, err := io.ReadAll(f)
+	f.Close()
+	if err != nil {
+		return err
+	}
+	var rootVal any
+	format, err := plist.Unmarshal(raw, &rootVal)
+	if err != nil {
+		return fmt.Errorf("%s: %w", springBoardManagedRelPath, err)
+	}
+	doc, ok := rootVal.(map[string]any)
+	if !ok {
+		return fmt.Errorf("%s: not a dictionary", springBoardManagedRelPath)
+	}
+	_, hasFill := doc[islandFillKey]
+	changed := false
+	if setLockscreen {
+		if lockscreen {
+			if _, ok := doc["SBDontLockEver"]; ok {
+				delete(doc, "SBDontLockEver")
+				changed = true
+			}
+		} else if v, ok := doc["SBDontLockEver"].(bool); !ok || !v {
+			doc["SBDontLockEver"] = true
+			changed = true
+		}
+	} else if len(doc) == 0 || (len(doc) == 1 && hasFill) {
+		// Earlier builds overwrote this plist with only SBAlwaysRenderSystemApertureFillOnGPU.
+		doc["SBDontLockEver"] = true
+		changed = true
+	}
+	if fill {
+		if v, ok := doc[islandFillKey].(bool); !ok || !v {
+			doc[islandFillKey] = true
+			changed = true
+		}
+	} else if hasFill {
+		delete(doc, islandFillKey)
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	if len(doc) == 0 {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	if format != plist.BinaryFormat && format != plist.XMLFormat {
+		format = plist.BinaryFormat
+	}
+	data, err := plist.Marshal(doc, format)
+	if err != nil {
+		return err
+	}
+	mode := finfo.Mode().Perm()
+	if mode == 0 {
+		mode = 0o644
+	}
+	return writeFileAtomicWithXattrs(path, data, mode, xattrs)
+}
+
 func dataCmd(args []string) error {
 	fl := flag.NewFlagSet("data", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
 	ikernel := fl.String("ikernel", "", "ikernel, which runs the firmware's newfs_apfs for the disk")
 	lockscreen := fl.Bool("lockscreen", false, "keep the phone's lock screen")
+	islandFill := fl.String("island-fill", "no", "yes, no, or keep: draw the idle Dynamic Island pill in SpringBoard")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
+		usage()
+	}
+	if *islandFill != "yes" && *islandFill != "no" && *islandFill != "keep" {
 		usage()
 	}
 	if b, err := os.ReadFile(filepath.Join(*root, "System/Library/CoreServices/SystemVersion.plist")); err == nil &&
@@ -605,7 +811,7 @@ func dataCmd(args []string) error {
 	if *ikernel == "" {
 		usage()
 	}
-	if err := prepareData(*root, *ikernel, *lockscreen); err != nil {
+	if err := prepareData(*root, *ikernel, *lockscreen, *islandFill); err != nil {
 		return err
 	}
 	clearSetAside(*root)

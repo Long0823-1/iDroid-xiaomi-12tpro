@@ -114,9 +114,8 @@ func maxRegistryID(v value) uint64 {
 	return uint64(maxID)
 }
 
-// Legacy local IPSW installs only have the generated registry. Replace or add the
-// battery service and add the motion sensors' and the ringer's services under AppleARMPE
-// while preserving every other registry entry.
+// Legacy local IPSW installs only have the generated registry. Refresh synthetic
+// services under AppleARMPE, preserving their IDs and all other registry entries.
 func migrateRegistry(dir string) error {
 	path := filepath.Join(dir, registryFile)
 	v, err := readRegistry(path)
@@ -137,15 +136,16 @@ func migrateRegistry(dir string) error {
 			class, _ := node.get("class")
 			name, _ := node.get("name")
 			names[name] = true
-			if class == vStr("AppleSmartBattery") {
-				entryID, _ := node.get("id")
-				id, ok := entryID.(vNum)
-				if !ok {
-					return fmt.Errorf("invalid battery registry ID")
-				}
-				services[i] = nodeValue(batteryService(&ids{uint64(id)}))
+			var replace func(*ids) *regNode
+			switch {
+			case class == vStr("AppleSmartBattery"):
+				replace = batteryService
 				battery = true
-			} else if name == vStr("pointer") {
+			case name == vStr("gamepad"):
+				replace = gamepadService
+			case name == vStr("mouse"):
+				replace = mouseService
+			case name == vStr("pointer"):
 				if props, pi := node.get("props"); pi >= 0 {
 					if d, ok := props.(vDict); ok {
 						d.set("PointerResolution", vNum(400<<16))
@@ -154,7 +154,16 @@ func migrateRegistry(dir string) error {
 						node[pi].v = d
 					}
 				}
+				continue
+			default:
+				continue
 			}
+			entryID, _ := node.get("id")
+			id, ok := entryID.(vNum)
+			if !ok {
+				return fmt.Errorf("invalid %v registry ID", name)
+			}
+			services[i] = nodeValue(replace(&ids{uint64(id)}))
 		}
 		if !battery {
 			services = append(services, nodeValue(batteryService(next)))
@@ -162,19 +171,19 @@ func migrateRegistry(dir string) error {
 		if !names[vStr("stylus")] {
 			services = append(services, nodeValue(stylusService(next)))
 		}
+		for _, n := range append(motionServices(&ids{}), ringerService(&ids{}), keyboardService(&ids{}), gamepadService(&ids{}), mouseService(&ids{}), lightService(&ids{})) {
+			if !names[vStr(n.name)] {
+				n.id = next.take()
+				services = append(services, nodeValue(n))
+			}
+		}
 		if !names[vStr("pointer")] {
-			services = append(services, nodeValue(hidService(next, "pointer", "iDroid Mouse", 0x01, 0x02, vDict{
+			services = append(services, nodeValue(hidService(next, "pointer", "iDroid Trackpad", 0x01, 0x02, vDict{
 				{"Built-In", vBool(false)}, {"Transport", vStr("USB")},
 				{"PointerResolution", vNum(400 << 16)},
 				{"HIDPointerResolution", vNum(400 << 16)},
 				{"HIDScrollResolution", vNum(400 << 16)},
 			})))
-		}
-		for _, n := range append(motionServices(&ids{}), ringerService(&ids{})) {
-			if !names[vStr(n.name)] {
-				n.id = next.take()
-				services = append(services, nodeValue(n))
-			}
 		}
 		// The children key already exists on the parsed node.
 		platform.set("children", services)

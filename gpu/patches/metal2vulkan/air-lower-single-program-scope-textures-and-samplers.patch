@@ -245,8 +245,8 @@ index 9e9fd34c1139e516fe1267dd0de0df30a0806bb6..a03c6cff29337b65ce2c8e6c9db29b35
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2481;
-+pub const SEMANTICS_VERSION: u32 = 2482;
+-pub const SEMANTICS_VERSION: u32 = 2491;
++pub const SEMANTICS_VERSION: u32 = 2492;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another

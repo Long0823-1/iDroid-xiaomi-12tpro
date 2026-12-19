@@ -232,6 +232,7 @@
     <string name="settings_audio_effects_off">低延迟路径（默认），保持铃声与振动同步</string>
     <string name="settings_camera">iPhone 相机</string>
     <string name="settings_camera_detail">不使用相机时可关闭此功能，减少内存和 GPU 占用。下次启动 iOS 时生效。</string>
+    <string name="bluetooth_permission_off">要在 iOS 中发现蓝牙设备，请在 Android 的 iDroid 应用权限中允许访问「附近的设备」，然后在 iOS 中重新打开蓝牙。</string>
     <string name="camera_permission_off">请在 Android 的 iDroid 应用设置中允许使用相机。</string>
     <string name="camera_wide">优先使用超广角</string>
     <string name="camera_wide_detail">下次打开 iPhone 后置相机时使用最广视角。iOS 中的变焦标签保持不变。</string>
@@ -240,11 +241,6 @@
     <string name="stop_on_remove">划掉任务时关闭 iOS</string>
     <string name="stop_on_remove_detail">从安卓最近任务中划掉 iPhone 会结束当前会话，未保存的内容可能丢失。仅返回桌面会继续运行。</string>
     <string name="settings_pip_off">返回安卓桌面时，将 %1$s 放到后台</string>
-    <string name="settings_island">顶部遮挡</string>
-    <string name="settings_island_off">关闭</string>
-    <string name="settings_island_island">灵动岛</string>
-    <string name="settings_island_notch">刘海</string>
-    <string name="settings_island_note">仅外观: 在面板上绘制刘海或灵动岛。客系统的安全区域和灵动岛交互不受影响。</string>
     <string name="settings_tweaks_on">已启用（下次注销或重启后加载 ElleKit / Sileo 插件）</string>
     <string name="settings_tweaks_off">默认关闭以保障安全与稳定性</string>
     <string name="settings_pad_zoom">iPad 屏幕缩放按钮</string>
@@ -309,6 +305,7 @@
     <string name="settings_gpu_driver">GPU 驱动</string>
     <string name="settings_gpu_driver_auto">自动</string>
     <string name="settings_gpu_driver_turnip">Turnip</string>
+    <string name="settings_gpu_driver_panvk">PanVK</string>
     <string name="settings_gpu_driver_system">系统驱动</string>
     <string name="settings_turnip_mode">Turnip GPU 模式</string>
     <string name="settings_turnip_detail">%1$s · 下次启动时生效</string>

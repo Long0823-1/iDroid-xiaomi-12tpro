@@ -62,6 +62,105 @@ func TestRefreshRegistry(t *testing.T) {
 	}
 }
 
+// Versions 9 and 10 already had a mouse. With or without the original device tree, the
+// upgraded registry should match a fresh one, except for retained service IDs.
+func TestRefreshMouseRegistry(t *testing.T) {
+	for _, source := range []string{"retained tree", "registry only"} {
+		t.Run(source, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, registryDir)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			dt, err := parseDT(tinyTree())
+			if err != nil {
+				t.Fatal(err)
+			}
+			reg := buildRegistry(dt, false)
+			services := reg.children[0].children
+			i := slices.IndexFunc(services, func(n *regNode) bool { return n.name == "mouse" })
+			if i < 0 {
+				t.Fatal("missing mouse template")
+			}
+			mouse := services[i]
+			if source == "retained tree" {
+				if err := os.WriteFile(filepath.Join(dir, registryTree), tinyTree(), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				mouse.id = maxRegistryID(nodeValue(reg)) + 1
+			}
+			want := serializeRegistry(nodeValue(reg))
+			for _, stamp := range []string{"9\n", "10\n"} {
+				if stamp == "9\n" {
+					services[i] = hidService(&ids{mouse.id}, "mouse", "Mouse", 1, 2, vDict{
+						{"Built-In", vBool(false)}, {"Transport", vStr("USB")},
+						{"PointerAccelerationType", vStr("HIDMouseAcceleration")}})
+				} else {
+					services[i] = mouse
+					mouse.props.set("HIDPointerButtonCount", vU32(5))
+					pointer, _ := mouse.props.get("RelativePointer")
+					collection := pointer.(vDict)
+					elements, _ := collection.get("Elements")
+					collection.set("Elements", elements.(vArray)[:7]) // X, Y and five buttons
+				}
+				if err := writeRegistryAndStamp(dir, nodeValue(reg), stamp); err != nil {
+					t.Fatal(err)
+				}
+				if made, err := refreshRegistry(root, ""); err != nil || !made {
+					t.Fatalf("refresh from %q: made %v, err %v", stamp, made, err)
+				}
+				if got, err := os.ReadFile(filepath.Join(dir, registryFile)); err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("upgrade from %q differs from fresh registry: %v", stamp, err)
+				}
+			}
+			if made, err := refreshRegistry(root, ""); err != nil || made {
+				t.Fatalf("current refresh: made %v, err %v", made, err)
+			}
+		})
+	}
+}
+
+func TestMouseService(t *testing.T) {
+	props := mouseService(&ids{}).props
+	for _, pair := range (vDict{
+		{"PrimaryUsagePage", vNum(1)}, {"PrimaryUsage", vNum(2)},
+		{"HIDPointerAccelerationType", vStr("HIDMouseAcceleration")},
+		{"HIDScrollAccelerationType", vStr("HIDMouseScrollAcceleration")},
+		{"HIDPointerButtonCount", vU32(8)},
+	}) {
+		if got, _ := props.get(pair.k); got != pair.v {
+			t.Errorf("%s = %v, want %v", pair.k, got, pair.v)
+		}
+	}
+	if _, i := props.get("PointerAccelerationType"); i >= 0 {
+		t.Error("obsolete acceleration key")
+	}
+	check := func(key string, want [][2]vNum) {
+		t.Helper()
+		v, _ := props.get(key)
+		prefix := "Device"
+		if key != "DeviceUsagePairs" {
+			prefix = ""
+			d, _ := v.(vDict)
+			v, _ = d.get("Elements")
+		}
+		var got [][2]vNum
+		items, _ := v.(vArray)
+		for _, item := range items {
+			page, _ := item.(vDict).get(prefix + "UsagePage")
+			usage, _ := item.(vDict).get(prefix + "Usage")
+			got = append(got, [2]vNum{page.(vNum), usage.(vNum)})
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s = %v, want %v", key, got, want)
+		}
+	}
+	check("DeviceUsagePairs", [][2]vNum{{1, 2}, {1, 1}})
+	check("RelativePointer", [][2]vNum{{1, 0x30}, {1, 0x31}, {9, 1}, {9, 2}, {9, 3}, {9, 4}, {9, 5}, {9, 6}, {9, 7}, {9, 8}})
+	check("Scroll", [][2]vNum{{1, 0x38}, {0x0C, 0x238}})
+}
+
 func TestRefreshWithTruncatedRetainedTree(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, registryDir)
@@ -110,8 +209,11 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 		{name: "version 4 without a retained tree", stamp: "4\n", hasBattery: true, motion: []string{"accel", "gyro", "compass"}},
 		{name: "version 7 without a retained tree", stamp: "7\n", hasBattery: true,
 			motion: []string{"accel", "gyro", "compass", "devicemotion", "orientation"}},
+		{name: "version 13 without a retained tree", stamp: "13\n", hasBattery: true,
+			motion: []string{"accel", "gyro", "compass", "devicemotion", "orientation"}},
 		{name: "version 6 without a retained tree", stamp: "6\n", hasBattery: true,
 			motion: []string{"accel", "gyro", "compass", "devicemotion", "orientation"}},
+		{name: "version 7 without gamepad keys", stamp: "7\n", hasBattery: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -126,10 +228,19 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 			legacy := buildRegistry(dt, false)
 			platform := legacy.children[0]
 			// Registries before version 4 have no motion sensors, version 4 no device motion
-			// or orientation.
+			// or orientation, and none before version 14 an ambient light sensor.
 			kept := platform.children[:0]
 			for _, service := range platform.children {
+				if service.name == "mouse" || (service.name == "gamepad" && tc.stamp != "7\n") {
+					continue
+				}
+				if service.name == "gamepad" {
+					service.props.set("Keyboard", vDict{})
+				}
 				motion := slices.ContainsFunc(motionServices(&ids{}), func(m *regNode) bool { return m.name == service.name })
+				if service.name == "als" {
+					continue
+				}
 				if !motion || slices.Contains(tc.motion, service.name) {
 					kept = append(kept, service)
 				}
@@ -182,6 +293,23 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 				class, _ := node.get("class")
 				name, _ := node.get("name")
 				motion[name]++
+				if name == vStr("gamepad") {
+					props, _ := node.get("props")
+					keys, _ := props.(vDict).get("Keyboard")
+					elements, _ := keys.(vDict).get("Elements")
+					want := map[value]bool{vNum(0x223): true, vNum(0x204): true, vNum(0x209): true, vNum(0xb2): true}
+					for _, element := range elements.(vArray) {
+						page, _ := element.(vDict).get("UsagePage")
+						usage, _ := element.(vDict).get("Usage")
+						if page != vNum(0x0c) || !want[usage] {
+							t.Fatalf("unexpected gamepad key: %v", element)
+						}
+						delete(want, usage)
+					}
+					if len(want) != 0 {
+						t.Fatalf("missing gamepad consumer usages: %v", want)
+					}
+				}
 				if class != vStr("AppleSmartBattery") {
 					continue
 				}
@@ -196,7 +324,7 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 			if found != 1 {
 				t.Fatalf("found %d battery services", found)
 			}
-			for _, name := range []string{"accel", "gyro", "compass", "devicemotion", "orientation"} {
+			for _, name := range []string{"accel", "gyro", "compass", "devicemotion", "orientation", "mouse", "gamepad", "keyboard", "als"} {
 				if motion[vStr(name)] != 1 {
 					t.Fatalf("found %d %s services", motion[vStr(name)], name)
 				}
@@ -953,7 +1081,9 @@ func TestDuoDualDisplayRegistry(t *testing.T) {
 		} else if pg == vNum(0x01) && us == vNum(0x02) {
 			sr, _ := svc.props.get("HIDScrollResolution")
 			pr, _ := svc.props.get("HIDPointerResolution")
-			hasHighResScroll = (sr == vNum(400<<16) && pr == vNum(400<<16))
+			if sr == vNum(400<<16) && pr == vNum(400<<16) {
+				hasHighResScroll = true
+			}
 		}
 	}
 	if touchUUIDs[vStr(wantCoverUUID)] != 1 || touchUUIDs[vStr(wantInnerUUID)] != 1 {

@@ -21,19 +21,44 @@ public class GpuDriverTest {
         checkAttempt(phone.get(0), Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES);
         checkAttempt(phone.get(1), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
         checkAttempt(phone.get(2), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
-        checkAttempt(phone.get(3), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
-        checkAttempt(phone.get(4), Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES);
-        checkAttempt(phone.get(5), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
+        // When PanVK follows System, keep the existing adapter and services order.
+        checkAttempt(phone.get(3), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        checkAttempt(phone.get(4), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        checkAttempt(phone.get(5), Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES);
         checkAttempt(phone.get(6), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
-        // A package without the shim retains the wallpaper and camera path.
+        // An explicit PanVK choice reaches its small-floor full-GPU attempt before the
+        // system driver's small-floor and adapter fallbacks (Mali-G78 / Exynos 2100).
+        List<Gpu.Attempt> panvkFirst = Gpu.attempts(Device.PHONE,
+                Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP), true, false);
+        checkAttempt(panvkFirst.get(0), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
+        checkAttempt(panvkFirst.get(1), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+        checkAttempt(panvkFirst.get(2), Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES);
+        checkAttempt(panvkFirst.get(3), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        checkAttempt(panvkFirst.get(4), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        checkAttempt(panvkFirst.get(5), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        checkAttempt(panvkFirst.get(6), Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES);
+        if (panvkFirst.size() != 7) throw new AssertionError("unexpected attempts with PanVK first");
+        List<Gpu.Attempt> panvkFirstPad = Gpu.attempts(Device.PAD,
+                Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP), true, false);
+        if (panvkFirstPad.size() != 6) throw new AssertionError("unexpected iPad attempts with PanVK first");
+        checkAttempt(panvkFirstPad.get(3), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        checkAttempt(panvkFirstPad.get(4), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        checkAttempt(panvkFirstPad.get(5), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        List<Gpu.Attempt> panvkFirstAppsOnly = Gpu.attempts(Device.PHONE,
+                Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM), true, true);
+        if (panvkFirstAppsOnly.size() != 5) throw new AssertionError("unexpected apps-only attempts with PanVK");
+        checkAttempt(panvkFirstAppsOnly.get(2), Gpu.Driver.PANVK, true, false, Gpu.Probe.APPS);
+        checkAttempt(panvkFirstAppsOnly.get(4), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        // A package without the shim still tries the native small floor on Vulkan 1.3+ drivers.
         List<Gpu.Attempt> bare = Gpu.attempts(Device.PHONE, system, false, false);
         if (bare.size() != 2) throw new AssertionError("unexpected attempt without shim");
-        checkAttempt(bare.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
-        checkAttempt(Gpu.attempts(Device.PHONE, system, true, true).get(0),
-                Gpu.Driver.SYSTEM, false, false, Gpu.Probe.APPS);
+        checkAttempt(bare.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        List<Gpu.Attempt> appsOnlyPhone = Gpu.attempts(Device.PHONE, system, true, true);
+        checkAttempt(appsOnlyPhone.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.APPS);
+        checkAttempt(appsOnlyPhone.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
         // Drawing on the CPU is a developer's: no attempt that leaves iOS to it otherwise.
         List<Gpu.Attempt> gpuOnly = Gpu.attempts(Device.PHONE, bundled, true, false, false);
-        if (gpuOnly.size() != 5) throw new AssertionError("attempts without CPU drawing");
+        if (gpuOnly.size() != 6) throw new AssertionError("attempts without CPU drawing");
         for (Gpu.Attempt a : gpuOnly)
             if (a.probe.cpuRendering()) throw new AssertionError(a.name() + " draws on the CPU");
         if (Gpu.attempts(Device.PHONE, bundled, true, false, true).size() != phone.size())
@@ -44,15 +69,16 @@ public class GpuDriverTest {
         List<Gpu.Attempt> pad = Gpu.attempts(Device.PAD, system, false, false);
         if (pad.size() != 2) throw new AssertionError("iPad without adapter");
         checkAttempt(pad.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
-        checkAttempt(pad.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
-        // An app-capable driver still wins over wallpaper-only acceleration.
+        checkAttempt(pad.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        // Native small-floor Vulkan 1.3+ runs full GPU before the Vulkan 1.1/1.2 adapter fallback.
         List<Gpu.Attempt> adapted = Gpu.attempts(Device.PAD, system, true, false);
         if (adapted.size() != 3) throw new AssertionError("iPad with adapter");
-        checkAttempt(adapted.get(1), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
-        checkAttempt(adapted.get(2), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
+        checkAttempt(adapted.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        checkAttempt(adapted.get(2), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
         List<Gpu.Attempt> pro12 = Gpu.attempts(Device.IPAD_PRO_12_9, system, true, false);
         if (pro12.size() != 3) throw new AssertionError("iPad Pro 12.9 with adapter");
-        checkAttempt(pro12.get(2), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
+        checkAttempt(pro12.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        checkAttempt(pro12.get(2), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
         checkAttempt(Gpu.attempts(Device.MAC, system, true, false).get(1),
                 Gpu.Driver.SYSTEM, true, true, Gpu.Probe.YES);
 
@@ -62,6 +88,10 @@ public class GpuDriverTest {
         Gpu.promoteRemembered(panvkSmall, Arrays.asList("panvk", "current", "small"), "current");
         checkAttempt(panvkSmall.get(0), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
         checkAttempt(panvkSmall.get(1), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
+
+        List<Gpu.Attempt> systemSmall = Gpu.attempts(Device.PHONE, system, true, false);
+        Gpu.promoteRemembered(systemSmall, Arrays.asList("system", "current", "small"), "current");
+        checkAttempt(systemSmall.get(0), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
 
         List<Gpu.Attempt> systemAdapt = Gpu.attempts(Device.PHONE, system, true, false);
         Gpu.promoteRemembered(systemAdapt, Arrays.asList("system", "current", "adapt"), "current");
@@ -91,8 +121,233 @@ public class GpuDriverTest {
         checkAttempt(recovered.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
     }
 
+    private static List<String> turnipArgs(Gpu.TurnipMode mode) {
+        switch (mode) {
+            case SAFE: return Arrays.asList("--env", "TU_DEBUG=noubwc");
+            case UBWC_HINT: return Arrays.asList("--env", "TU_DEBUG=",
+                    "--env", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1");
+            case UBWC: return Arrays.asList("--env", "TU_DEBUG=");
+            case SYSMEM: return Arrays.asList("--env", "TU_DEBUG=sysmem,noubwc");
+            default: throw new AssertionError("unrecognized Turnip policy: " + mode);
+        }
+    }
+
+    private static void checkDriverPolicy() {
+        File host = new File("libs", Gpu.HOST);
+        for (Gpu.TurnipMode mode : Gpu.TurnipMode.values()) {
+            Gpu.DriverPolicy policy = new Gpu.DriverPolicy(Device.WATCH, Gpu.DriverMode.AUTO, mode, false);
+            Gpu.DriverPolicy next = new Gpu.DriverPolicy(Device.PHONE, Gpu.DriverMode.SYSTEM,
+                    Gpu.TurnipMode.values()[(mode.ordinal() + 1) % Gpu.TurnipMode.values().length], true);
+            List<Gpu.Attempt> order = Gpu.attempts(policy.device,
+                    Arrays.asList(Gpu.Driver.TURNIP, Gpu.Driver.SYSTEM, Gpu.Driver.PANVK), true, policy.appsOnly);
+            boolean sawTurnip = false;
+            for (Gpu.Attempt attempt : order) {
+                if (attempt.driver != Gpu.Driver.TURNIP) continue;
+                sawTurnip = true;
+                List<String> cmd = attempt.command("libs", host, policy.turnip);
+                int first = cmd.indexOf("--env");
+                int end = cmd.indexOf("--driver");
+                if (first < 0 || end < first + 2 || !cmd.subList(first + 2, end).equals(turnipArgs(mode)))
+                    throw new AssertionError("unexpected Turnip policy for " + mode + ": " + cmd);
+            }
+            if (!sawTurnip) throw new AssertionError("missing Turnip attempt");
+            if (policy.device != Device.WATCH || policy.driver != Gpu.DriverMode.AUTO || policy.appsOnly
+                    || policy.turnip != mode || next.device != Device.PHONE)
+                throw new AssertionError("a later policy altered the current operation");
+        }
+    }
+
+    private static void checkAdapterCompositor(File home, File log) throws Exception {
+        Gpu.DriverPolicy policy = new Gpu.DriverPolicy(Device.PHONE, Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, home);
+        Gpu.Attempt adapter = new Gpu.Attempt(Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        if (adapter.effectiveProbe(Device.PHONE, policy.appsOnly, log, 0) != Gpu.Probe.APPS)
+            throw new AssertionError("missing log must keep apps only");
+        Files.write(log.toPath(), Arrays.asList("ordered attachment access bridged"));
+        if (adapter.effectiveProbe(Device.PHONE, policy.appsOnly, log, 0) != Gpu.Probe.YES)
+            throw new AssertionError("bridged adapter must enable phone compositing");
+        long from = log.length();
+        Files.write(log.toPath(), Arrays.asList("other probe"), java.nio.file.StandardOpenOption.APPEND);
+        if (adapter.effectiveProbe(Device.PHONE, policy.appsOnly, log, from) != Gpu.Probe.APPS)
+            throw new AssertionError("a previous attempt's capability must not promote the current one");
+        if (adapter.effectiveProbe(Device.PAD, policy.appsOnly, log, 0) != Gpu.Probe.APPS
+                || adapter.effectiveProbe(Device.WATCH, policy.appsOnly, log, 0) != Gpu.Probe.APPS)
+            throw new AssertionError("adapter promotion is for phones");
+        Gpu.Attempt unadapted = new Gpu.Attempt(Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
+        if (unadapted.effectiveProbe(Device.PHONE, policy.appsOnly, log, 0) != Gpu.Probe.APPS)
+            throw new AssertionError("unadapted attempt must keep apps only");
+        File appsOnly = new File(home, "gpu-apps-only");
+        Files.createFile(appsOnly.toPath());
+        try {
+            if (adapter.effectiveProbe(policy.device, policy.appsOnly, log, 0) != Gpu.Probe.YES)
+                throw new AssertionError("changing the marker must not change an active probe");
+            Gpu.DriverPolicy next = new Gpu.DriverPolicy(policy.device, policy.driver, policy.turnip, home);
+            if (adapter.effectiveProbe(next.device, next.appsOnly, log, 0) != Gpu.Probe.APPS)
+                throw new AssertionError("apps-only override must be respected on the next probe");
+        } finally {
+            Files.delete(appsOnly.toPath());
+            Files.delete(log.toPath());
+        }
+    }
+
+    private static void checkDriverOrder() {
+        List<Gpu.Driver> bundled = Arrays.asList(
+                Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP, Gpu.Driver.PANVK);
+        // Auto tries the device's own driver first on a first boot or after a stale record.
+        if (!Gpu.orderDrivers(bundled, Gpu.DriverMode.AUTO, false,
+                java.util.Collections.emptyList(), "current")
+                .equals(Arrays.asList(Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP, Gpu.Driver.PANVK)))
+            throw new AssertionError("auto system first");
+        if (!Gpu.orderDrivers(bundled, Gpu.DriverMode.AUTO, false,
+                Arrays.asList("panvk", "old"), "current")
+                .equals(Arrays.asList(Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP, Gpu.Driver.PANVK)))
+            throw new AssertionError("stale PanVK record");
+        // A driver that took the device with this package and system goes first, PanVK included.
+        if (!Gpu.orderDrivers(bundled, Gpu.DriverMode.AUTO, false,
+                Arrays.asList("panvk", "current"), "current")
+                .equals(Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP)))
+            throw new AssertionError("remembered PanVK");
+        if (!Gpu.orderDrivers(bundled, Gpu.DriverMode.AUTO, false,
+                Arrays.asList("panvk", "current", "small"), "current")
+                .equals(Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP)))
+            throw new AssertionError("remembered PanVK with a saved mode");
+        // The remembered reduced mode still becomes the first attempt on the next boot.
+        List<Gpu.Attempt> rememberedPanvk = Gpu.attempts(Device.PHONE,
+                Gpu.orderDrivers(bundled, Gpu.DriverMode.AUTO, false,
+                        Arrays.asList("panvk", "current", "small"), "current"),
+                true, false);
+        Gpu.promoteRemembered(rememberedPanvk, Arrays.asList("panvk", "current", "small"), "current");
+        checkAttempt(rememberedPanvk.get(0), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        // A stale record does not promote a reduced mode over the device's own driver.
+        List<Gpu.Attempt> stalePanvk = Gpu.attempts(Device.PHONE,
+                Gpu.orderDrivers(bundled, Gpu.DriverMode.AUTO, false,
+                        Arrays.asList("panvk", "old", "small"), "current"),
+                true, false);
+        Gpu.promoteRemembered(stalePanvk, Arrays.asList("panvk", "old", "small"), "current");
+        checkAttempt(stalePanvk.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+        if (!Gpu.orderDrivers(bundled, Gpu.DriverMode.PANVK, false,
+                Arrays.asList("system", "current"), "current")
+                .equals(Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP)))
+            throw new AssertionError("chosen PanVK");
+        if (!Gpu.orderDrivers(bundled, Gpu.DriverMode.SYSTEM, true,
+                Arrays.asList("panvk", "current"), "current")
+                .equals(Arrays.asList(Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP, Gpu.Driver.PANVK)))
+            throw new AssertionError("chosen system");
+        // Explicit System and fresh Auto retain the adapter fallback before PanVK's small floor.
+        List<Gpu.Attempt> systemChosen = Gpu.attempts(Device.PHONE,
+                Gpu.orderDrivers(bundled, Gpu.DriverMode.SYSTEM, false,
+                        Arrays.asList("panvk", "current"), "current"), true, false);
+        if (systemChosen.size() != 7) throw new AssertionError("unexpected chosen-System attempts");
+        checkAttempt(systemChosen.get(3), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        checkAttempt(systemChosen.get(4), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        checkAttempt(systemChosen.get(6), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        List<Gpu.Attempt> freshAuto = Gpu.attempts(Device.PHONE,
+                Gpu.orderDrivers(bundled, Gpu.DriverMode.AUTO, false,
+                        java.util.Collections.emptyList(), "current"), true, false);
+        if (freshAuto.size() != 7) throw new AssertionError("unexpected fresh-Auto attempts");
+        checkAttempt(freshAuto.get(4), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        checkAttempt(freshAuto.get(6), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        if (!Gpu.orderDrivers(bundled, Gpu.DriverMode.AUTO, true,
+                java.util.Collections.emptyList(), "current")
+                .equals(Arrays.asList(Gpu.Driver.TURNIP, Gpu.Driver.SYSTEM, Gpu.Driver.PANVK)))
+            throw new AssertionError("Turnip SoC preference");
+        if (!Gpu.orderDrivers(bundled, Gpu.DriverMode.AUTO, true,
+                Arrays.asList("panvk", "current", "small"), "current")
+                .equals(Arrays.asList(Gpu.Driver.TURNIP, Gpu.Driver.SYSTEM, Gpu.Driver.PANVK)))
+            throw new AssertionError("Turnip SoC preference over remembered PanVK");
+
+        // Auto offers PanVK only on a Mali kbase (or when the user chose it), and never
+        // without a packaged driver.
+        if (!Gpu.includePanvk(true, true, Gpu.DriverMode.AUTO)) throw new AssertionError("Mali auto");
+        if (Gpu.includePanvk(true, false, Gpu.DriverMode.AUTO)) throw new AssertionError("non-Mali auto");
+        if (!Gpu.includePanvk(true, false, Gpu.DriverMode.PANVK)) throw new AssertionError("chosen PanVK");
+        if (Gpu.includePanvk(false, true, Gpu.DriverMode.AUTO)) throw new AssertionError("unpackaged PanVK");
+    }
+
+    private static void checkCacheReset(File home) throws Exception {
+        File cache = new File(home, ".cache"), marker = new File(home, ".cache-version");
+        File records = ShaderPrecompile.dir(home), force = new File(records, "force");
+        File kept = new File(records, "record");
+        Files.createDirectories(records.toPath());
+        Files.createFile(kept.toPath());
+        Files.write(marker.toPath(), Arrays.asList("old"));
+        Files.createFile(cache.toPath());
+        try {
+            Gpu.updateCaches(home, marker, Files.readAllLines(marker.toPath()), "new", "key");
+            throw new AssertionError("invalid cache root accepted");
+        } catch (java.io.IOException expected) {
+            if (marker.exists()) throw new AssertionError("failed cleanup left a reusable marker");
+            if (force.exists()) throw new AssertionError("failed cleanup requested replay");
+        }
+        Files.delete(cache.toPath());
+        File rt = new File(cache, "reims-vgpu-rt"), mesa = new File(cache, "mesa");
+        for (File f : Arrays.asList(rt, mesa)) {
+            Files.createDirectories(f.toPath());
+            Files.createFile(new File(f, "stale").toPath());
+        }
+        Gpu.updateCaches(home, marker, java.util.Collections.emptyList(), "new", "key");
+        if (rt.exists() || mesa.exists() || !Files.readAllLines(marker.toPath()).equals(Arrays.asList("new", "key")))
+            throw new AssertionError("cache retry");
+        if (!force.isFile() || !kept.isFile()) throw new AssertionError("retry lost shader replay");
+        Files.delete(force.toPath());
+        Files.createDirectory(rt.toPath());
+        Files.createDirectory(mesa.toPath());
+        Gpu.updateCaches(home, marker, Files.readAllLines(marker.toPath()), "again", "key");
+        if (!rt.exists() || !mesa.exists() || !Files.readAllLines(marker.toPath()).equals(Arrays.asList("again", "key")))
+            throw new AssertionError("same GPU inputs lost the cache on reinstall");
+        if (force.exists()) throw new AssertionError("unchanged GPU inputs requested replay");
+        Gpu.updateCaches(home, marker, Files.readAllLines(marker.toPath()), "changed", "other");
+        if (rt.exists() || mesa.exists()) throw new AssertionError("different GPU inputs kept stale cache");
+        if (!force.isFile() || !kept.isFile()) throw new AssertionError("GPU change lost shader replay");
+        Files.delete(force.toPath());
+        Files.createDirectory(rt.toPath());
+        Gpu.updateCaches(home, marker, Files.readAllLines(marker.toPath()), "unknown", null);
+        if (marker.exists() || rt.exists()) throw new AssertionError("unknown GPU inputs accepted");
+        if (!force.isFile()) throw new AssertionError("cache wipe without a key missed replay");
+        Files.delete(force.toPath());
+        Files.delete(kept.toPath());
+        Files.delete(records.toPath());
+        Files.delete(cache.toPath());
+    }
+
+    private static void checkRenderBoxGpu() {
+        if (!Gpu.supportsRenderBoxGpu(new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES)))
+            throw new AssertionError("expected RenderBox GPU enabled on full-floor system driver");
+        Gpu.Attempt[] disabled = {
+            null,
+            new Gpu.Attempt(Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES),
+            new Gpu.Attempt(Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS),
+            new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.APPS),
+            new Gpu.Attempt(Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES),
+            new Gpu.Attempt(Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES),
+            new Gpu.Attempt(Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL),
+            new Gpu.Attempt(Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL),
+        };
+        for (Gpu.Attempt a : disabled) {
+            if (Gpu.supportsRenderBoxGpu(a))
+                throw new AssertionError("expected RenderBox GPU disabled for " + (a == null ? "null" : a.name() + "/" + a.probe));
+        }
+    }
+
+    private static void checkVibrancy(Device device, Gpu.Attempt attempt, boolean expected) {
+        List<String> options = new java.util.ArrayList<>();
+        Gpu.addRenderingEnvironment(options, device, attempt);
+        boolean clamped = java.util.Collections.indexOfSubList(options,
+                Arrays.asList("--system-env", "CA_VIBRANT_CLAMP_LIMIT=1")) >= 0;
+        if (clamped != expected)
+            throw new AssertionError("vibrancy clamp for " + device + "/" + attempt.probe);
+    }
+
     public static void main(String[] args) throws Exception {
+        checkDriverPolicy();
         checkAttempts();
+        checkDriverOrder();
+        checkRenderBoxGpu();
+        Gpu.Attempt system = new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+        checkVibrancy(Device.PHONE, system, true);
+        checkVibrancy(Device.PAD, new Gpu.Attempt(Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL), true);
+        checkVibrancy(Device.PHONE, new Gpu.Attempt(Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS), false);
+        checkVibrancy(Device.MAC, system, false);
+        checkVibrancy(Device.WATCH, system, false);
         // At 8 GB there is no memory warning. The CPU result alone keeps the notice.
         if (!Gpu.Probe.SERVICES.cpuRendering() || !Gpu.Probe.NO_HOST.cpuRendering()
                 || !Gpu.Probe.REFUSED.cpuRendering() || Gpu.Probe.YES.cpuRendering()
@@ -102,6 +357,8 @@ public class GpuDriverTest {
         File driver = new File(home, "gpu-driver"), log = new File(home, "gpu-host.log");
         File isp = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
         try {
+            checkCacheReset(home);
+            checkAdapterCompositor(home, log);
             List<String> expected = new java.util.ArrayList<>(Arrays.asList(
                     "--gpu", "@dev.idroid.panel.gpu", "--gpu-only", "MercuryPosterExtension",
                     "--gpu-only", "CollectionsPoster"));

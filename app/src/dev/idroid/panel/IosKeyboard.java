@@ -78,7 +78,6 @@ final class IosKeyboard {
         if (link == null || !isHardwareKeyboardEvent(e)) return false;
         int action = e.getAction();
         if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) return false;
-        if (e.getDeviceId() > 0) link.hardwareKeyboard(true);
         boolean down = action == KeyEvent.ACTION_DOWN;
         int code = e.getKeyCode();
 

@@ -3,12 +3,12 @@ module idroid/tools/fwprep
 go 1.26.0
 
 require (
-	github.com/blacktop/go-apfs v1.0.37
+	github.com/blacktop/go-apfs v1.0.34
 	github.com/blacktop/go-plist v1.0.2
 	github.com/blacktop/lzfse-cgo v1.3.0
 	github.com/hashicorp/golang-lru/v2 v2.0.7
-	github.com/klauspost/compress v1.18.5
-	github.com/ulikunitz/xz v0.5.18
+	github.com/klauspost/compress v1.20.2
+	github.com/ulikunitz/xz v0.5.17
 	golang.org/x/crypto v0.60.0
 	golang.org/x/sync v0.25.0
 )
