@@ -1699,6 +1699,11 @@ void activate_io_interest(uint64_t key) {
 // and snapshot port metadata. Repurposes d.port / d.ports[k] to hold receiver names.
 CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id, uint64_t options) {
   CopyoutMeta meta{};
+  if (log_on(Log::kLoad) && strstr(g_exe_path, "containermanagerd")) {
+    uint32_t persona = m->has_voucher ? static_cast<uint32_t>(g->ports[m->voucher_port].kobj_data) : 0;
+    logf("voucher receive: sender %d uid %u voucher %u persona %u options %#llx",
+         m->sender_pid, m->sender_uid, m->has_voucher, persona, static_cast<unsigned long long>(options));
+  }
   if (!m->has_voucher && m->io_notifier) {
     // Queued messages must not keep a released registration alive. IOKit checks
     // for an outstanding user reference before invoking the callback.

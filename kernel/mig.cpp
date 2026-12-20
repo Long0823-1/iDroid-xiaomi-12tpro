@@ -926,6 +926,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         return 0;
       }
       uint32_t val = command == 3 ? static_cast<uint32_t>(rq.kobj_data) : 1u;
+      ILOG(kLoad, "voucher attr: pid %d command %u value %u", proc::self_pid(), command, val);
       uint32_t payload[2] = {4, val};
       n = r.simple(KERN_SUCCESS, payload, 8);
       return 0;
