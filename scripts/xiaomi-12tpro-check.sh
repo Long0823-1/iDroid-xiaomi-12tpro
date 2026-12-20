@@ -1,8 +1,26 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Read-only device check by default. Install only when an APK path is supplied.
-# Usage: ANDROID_SERIAL=... sh scripts/xiaomi-12tpro-check.sh [path/to/idroid.apk]
+# Usage: ANDROID_SERIAL=... sh scripts/xiaomi-12tpro-check.sh [path/to/idroid.apk | --logs NEW_DIRECTORY]
 set -eu
+if [ "${1:-}" = "--logs" ]; then
+  [ "$#" -eq 2 ] || { echo "Usage: $0 --logs NEW_DIRECTORY" >&2; exit 2; }
+  command -v adb >/dev/null || { echo "adb is required" >&2; exit 1; }
+  adb get-state >/dev/null
+  umask 077
+  mkdir "$2"
+  for log in ikernel.log gpu-host.log; do
+    if adb exec-out run-as dev.idroid.panel cat "files/$log" > "$2/$log.tmp" 2>/dev/null; then
+      mv "$2/$log.tmp" "$2/$log"
+      echo "Saved $2/$log"
+    else
+      rm -f "$2/$log.tmp"
+      echo "Unavailable: $log" >&2
+    fi
+  done
+  echo "Review logs for private data before sharing."
+  exit 0
+fi
 if [ "$#" -gt 1 ]; then
   echo "Usage: $0 [apk]" >&2
   exit 2
