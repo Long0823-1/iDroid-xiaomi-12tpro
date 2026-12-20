@@ -264,6 +264,15 @@ Sys persona_call(const uint64_t* a) {
   if (op == 6 && a[3]) memcpy(&about, gp<uint8_t>(a[3]), 4);
   if (op == 10 && a[3]) memcpy(&about, gp<uint8_t>(a[3]) + 20, 4);
   uint32_t current = proc::persona_of_pid(about);
+  // containermanagerd validates a client against the manifest personas (Default/System);
+  // a user/501 service launchd put in the system-proxy (301) or universal (401) persona
+  // is a mobile-user client, so answer it as the Default persona (200) or every such
+  // daemon aborts with INVALID_PERSONA on its container query.
+  const char* caller_base = strrchr(g_exe_path, 47);
+  caller_base = caller_base ? caller_base + 1 : g_exe_path;
+  bool container_caller = strcmp(caller_base, "containermanagerd") == 0 ||
+                          strcmp(caller_base, "containermanagerd_system") == 0;
+  if (container_caller && (current == 301 || current == 401)) current = 200;
   ILOG(kLoad, "persona op %u caller pid %d (%s) about pid %d current %u", op,
        proc::self_pid(), g_exe_path, about, current);
   shm::Hold h(t->lock);
@@ -306,6 +315,7 @@ Sys persona_call(const uint64_t* a) {
       if (a[3]) memcpy(&id, gp<uint8_t>(a[3]), 4);
       ILOG(kLoad, "persona INFO requested id %u", id);
       if (!id) id = current;
+      if (container_caller && (id == 301 || id == 401)) id = 200;
       for (int i = 0; i < t->n; ++i)
         if (id_of(i) == id) { if (a[2]) memcpy(gp<uint8_t>(a[2]), t->info[i], 348); return Sys::ok(0); }
       return Sys::fail(d::ESRCH_);
