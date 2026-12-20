@@ -155,8 +155,6 @@ void persona_fill(uint8_t* info, uint32_t id, int32_t type, uint32_t uid, const 
   memcpy(info, &v, 4);
   memcpy(info + 4, &id, 4);
   memcpy(info + 8, &type, 4);
-  memcpy(info + 12, &uid, 4);   // gid
-  memcpy(info + 84, &uid, 4);   // gmuid
   snprintf(reinterpret_cast<char*>(info + 88), 256, "%s", name);
   memcpy(info + 344, &uid, 4);  // uid
 }
@@ -186,9 +184,9 @@ PersonaTable* personas() {
       if (identity::ios()) {
         persona_fill(g_personas->info[g_personas->n++], 200, 5 /*PERSONA_DEFAULT*/, 501,
                      "FEEDEEEE-DDDD-CCCC-BBBB-5555000001F5");
-        persona_fill(g_personas->info[g_personas->n++], 100, 3 /*PERSONA_SYSTEM*/, 501,
+        persona_fill(g_personas->info[g_personas->n++], 100, 4 /*PERSONA_SYSTEM*/, 501,
                      "FEEDEEEE-DDDD-CCCC-BBBB-3333000001F5");
-        persona_fill(g_personas->info[g_personas->n++], kSystemPersona, 3 /*PERSONA_SYSTEM*/, 0,
+        persona_fill(g_personas->info[g_personas->n++], kSystemPersona, 4 /*PERSONA_SYSTEM*/, 0,
                      "FEEDEEEE-DDDD-CCCC-BBBB-330000000000");
         persona_fill(g_personas->info[g_personas->n++], 199, 5 /*PERSONA_DEFAULT*/, 0,
                      "FEEDEEEE-DDDD-CCCC-BBBB-550000000000");
@@ -278,6 +276,17 @@ Sys persona_call(const uint64_t* a) {
   shm::Hold h(t->lock);
   auto id_of = [&](int i) { uint32_t v; memcpy(&v, t->info[i] + 4, 4); return v; };
   auto type_of = [&](int i) { int32_t v; memcpy(&v, t->info[i] + 8, 4); return v; };
+  // XNU copies only the requested version of kpersona_info. Version 1
+  // ends before persona_uid; writing a V2 record into it corrupts the caller.
+  auto copy_info = [&](int i) -> Sys {
+    if (!a[2]) return Sys::fail(d::EINVAL_);
+    uint32_t version;
+    memcpy(&version, gp<uint8_t>(a[2]), 4);
+    if (version != 1 && version != 2) return Sys::fail(d::EINVAL_);
+    memcpy(gp<uint8_t>(a[2]), t->info[i], version == 1 ? 344 : 348);
+    memcpy(gp<uint8_t>(a[2]), &version, 4);
+    return Sys::ok(0);
+  };
   switch (op) {
     case 1: case 2: {  // ALLOC, PALLOC
       if (!a[2] || t->n >= 64) return Sys::fail(d::EINVAL_);
@@ -305,8 +314,7 @@ Sys persona_call(const uint64_t* a) {
       for (int i = 0; i < t->n; ++i) {
         if (id_of(i) != current) continue;
         if (op == 4 && a[3]) memcpy(gp<uint8_t>(a[3]), &current, 4);
-        if (op != 4 && a[2]) memcpy(gp<uint8_t>(a[2]), t->info[i], 348);
-        return Sys::ok(0);
+        return op == 4 ? Sys::ok(0) : copy_info(i);
       }
       return Sys::fail(d::ESRCH_);  // no persona, or it is gone
     }
@@ -317,7 +325,7 @@ Sys persona_call(const uint64_t* a) {
       if (!id) id = current;
       if (container_caller && (id == 301 || id == 401)) id = 200;
       for (int i = 0; i < t->n; ++i)
-        if (id_of(i) == id) { if (a[2]) memcpy(gp<uint8_t>(a[2]), t->info[i], 348); return Sys::ok(0); }
+        if (id_of(i) == id) return copy_info(i);
       return Sys::fail(d::ESRCH_);
     }
     case 7: case 9: {  // FIND (by name/uid in info), FIND_BY_TYPE (info->persona_type)
