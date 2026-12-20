@@ -3349,21 +3349,18 @@ uint32_t persona_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p) return kNoPersona;
-  // launchd puts user/501 services in the system-proxy (301) or universal (401)
-  // persona; those exist so the spawn succeeds and usermanagerd can map the pid to
-  // the mobile user, but containermanagerd only validates manifest personas, so a
-  // client answering 301/401 aborts with INVALID_PERSONA on its container query.
-  // Answer the mobile Default persona (200) for them everywhere.
-  if (p->persona == 301 || p->persona == 401) return 200;
+  // System-proxy and universal services belong to the mobile user's personal
+  // kernel persona. The manifest's Default (200) is a distinct persona.
+  if (p->persona == 301 || p->persona == 401) return 1000;
   if (p->persona != kNoPersona) return p->persona;
   if (identity::watch()) return kSystemPersona;
   // An iOS daemon launchd spawned without a persona attribute is still a client of
   // containermanagerd, which refuses a client in no persona (INVALID_PERSONA): the
-  // mobile user's processes answer with its Default persona (200, bsd_misc.cpp's
+  // mobile user's processes answer with its personal persona (1000, bsd_misc.cpp's
   // manifest table) and every other user's (root, or a service user like _installd)
   // with the system persona (99), whose containers live under /private/var/containers
   // rather than the mobile user's.
-  if (identity::ios()) return p->cred.euid == 501 ? 200 : kSystemPersona;
+  if (identity::ios()) return p->cred.euid == 501 ? 1000 : kSystemPersona;
   return kNoPersona;
 }
 
