@@ -196,12 +196,14 @@ PersonaTable* personas() {
         // (type 6) and some (accountsd) into a type 4 one; without them it logs
         // "No matching personas of type 6 uid 501" and spawns with no persona at all,
         // so usermanagerd cannot map the pid to the mobile user's persona list and
-        // installd aborts on its daemon container. Unique strings follow the manifest
-        // derivation (type digit repeated, then the uid).
+        // installd aborts on its daemon container. They carry the mobile Default persona unique
+        // string: containermanagerd validates a client container query by that string
+        // against the manifest, which names no proxy/universal unique, so a derived
+        // string makes every user/501 service abort with INVALID_PERSONA.
         persona_fill(g_personas->info[g_personas->n++], 301, 6 /*PERSONA_SYSTEM_PROXY*/, 501,
-                     "FEEDEEEE-DDDD-CCCC-BBBB-6666000001F5");
+                     "FEEDEEEE-DDDD-CCCC-BBBB-5555000001F5");
         persona_fill(g_personas->info[g_personas->n++], 401, 4, 501,
-                     "FEEDEEEE-DDDD-CCCC-BBBB-4444000001F5");
+                     "FEEDEEEE-DDDD-CCCC-BBBB-5555000001F5");
       }
       // A watch's launchd spawns nothing into a persona, and its daemons still ask for the
       // caller's (containermanagerd refuses a client without one): there every process is
