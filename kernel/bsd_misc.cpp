@@ -175,6 +175,24 @@ PersonaTable* personas() {
       persona_fill(g_personas->info[1], 1001, 6 /*PERSONA_SYSTEM_PROXY*/, 0, "systemproxy");
       g_personas->n = 2;
       g_personas->next_id = 2;
+      // The personas usermanagerd's manifest (keybags/persona.kb) names on an iOS root:
+      // the mobile user's Default (200) and System (100), and the system user's System
+      // (99) and Default (199), each by the unique string the manifest derives from its
+      // type and uid. Without them containermanagerd answers a user-container query
+      // with INVALID_PERSONA (76) and lsd/pkd/appprotectiond/identityservicesd abort
+      // in a loop before SpringBoard, on a fresh root whose manifest usermanagerd has
+      // just populated. The pre-seeded 1000 above stays: app-group queries validate
+      // against that one (see its comment).
+      if (identity::ios()) {
+        persona_fill(g_personas->info[g_personas->n++], 200, 5 /*PERSONA_DEFAULT*/, 501,
+                     "FEEDEEEE-DDDD-CCCC-BBBB-5555000001F5");
+        persona_fill(g_personas->info[g_personas->n++], 100, 3 /*PERSONA_SYSTEM*/, 501,
+                     "FEEDEEEE-DDDD-CCCC-BBBB-3333000001F5");
+        persona_fill(g_personas->info[g_personas->n++], kSystemPersona, 3 /*PERSONA_SYSTEM*/, 0,
+                     "FEEDEEEE-DDDD-CCCC-BBBB-330000000000");
+        persona_fill(g_personas->info[g_personas->n++], 199, 5 /*PERSONA_DEFAULT*/, 0,
+                     "FEEDEEEE-DDDD-CCCC-BBBB-550000000000");
+      }
       // A watch's launchd spawns nothing into a persona, and its daemons still ask for the
       // caller's (containermanagerd refuses a client without one): there every process is
       // in the kernel's system persona unless it was put in another.

@@ -113,6 +113,11 @@ int main(int argc, char** argv) {
   uint32_t info[87] = {2};
   bad += !lookup || lookup(1000, info) != 0 || info[86] != 501 ||
          strcmp((const char*)info + 88, "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5") != 0;
+  // The manifest personas (keybags/persona.kb): containermanagerd validates a
+  // user-container query against the mobile Default persona, id 200.
+  memset(info, 0, sizeof info); info[0] = 2;
+  bad += !lookup || lookup(200, info) != 0 || info[86] != 501 ||
+         strcmp((const char*)info + 88, "FEEDEEEE-DDDD-CCCC-BBBB-5555000001F5") != 0;
   uid_t mine = voucher_get_current_persona();
   enum { kOther = 1001 };
   mach_voucher_t kv = persona_voucher(kOther);

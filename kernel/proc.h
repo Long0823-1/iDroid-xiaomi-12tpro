@@ -339,10 +339,11 @@ bool tweaks_active();
 // added to the environment of every program.
 extern const char* g_panel_env;
 // The persona a process runs in (kNoPersona: none, or no such process): the one it was
-// spawned into, or its parent's. A process no spawn put into one is in none on the phone's
-// root, as this kernel has always answered there, and in the system persona on any other
-// (the watch's): its containermanagerd refuses a client that is in no persona. The one answer
-// for every caller, persona(2) and the task's bank voucher alike.
+// spawned into, or its parent's. A process no spawn put into one answers with its user's
+// persona on an iOS root (200 for the mobile user, 99 for the system user) and with the
+// system persona on the watch's: containermanagerd refuses a client that is in no persona
+// (INVALID_PERSONA). The one answer for every caller, persona(2) and the task's bank
+// voucher alike.
 inline constexpr uint32_t kNoPersona = 0xffffffffu;
 inline constexpr uint32_t kSystemPersona = 99;  // PERSONA_SYSTEM_UID
 uint32_t persona_of_pid(int32_t pid);

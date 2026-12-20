@@ -3349,8 +3349,17 @@ uint32_t persona_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p) return kNoPersona;
-  if (p->persona == kNoPersona && identity::watch()) return kSystemPersona;
-  return p->persona;
+  if (p->persona != kNoPersona) return p->persona;
+  if (identity::watch()) return kSystemPersona;
+  // An iOS daemon launchd spawned without a persona attribute is still a client of
+  // containermanagerd, which refuses a client in no persona (INVALID_PERSONA): the
+  // mobile user's daemons answer with its Default persona (200, bsd_misc.cpp's
+  // manifest table) and the system user's with the system persona (99).
+  if (identity::ios()) {
+    if (p->cred.euid == 501) return 200;
+    if (p->cred.euid == 0) return kSystemPersona;
+  }
+  return kNoPersona;
 }
 
 int32_t asid() {
