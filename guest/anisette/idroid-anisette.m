@@ -1455,6 +1455,8 @@ static NSURLRequest *alignAnisetteHeaders(NSURLRequest *req) {
   return mreq;
 }
 
+static void logStoreFailure(NSURLRequest *request, NSData *data, NSURLResponse *response);
+
 static NSURLSessionDataTask *hooked_dataTaskWithReqComp(
     NSURLSession *self, SEL _cmd, NSURLRequest *request,
     void (^completionHandler)(NSData *, NSURLResponse *, NSError *)) {
@@ -1469,8 +1471,10 @@ static NSURLSessionDataTask *hooked_dataTaskWithReqComp(
     alog(@"HTTP %@ %@", aligned.HTTPMethod ?: @"GET", u);
   }
   void (^wrapped)(NSData *, NSURLResponse *, NSError *) = completionHandler;
-  if (logReq && completionHandler) {
+  if (completionHandler) {
     wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
+      logStoreFailure(aligned, data, resp);
+      if (!logReq) { completionHandler(data, resp, err); return; }
       NSInteger sc = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
       if (isGSATrackedURL(aligned.URL)) {
         if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
@@ -1502,6 +1506,33 @@ static void logServiceResult(NSURL *url, NSURLResponse *response, NSError *error
                          ? ((NSHTTPURLResponse *)response).statusCode : 0;
   alog(@"service result host=%@ status=%ld error=%@(%ld)",
        host, (long)status, error.domain ?: @"-", (long)error.code);
+}
+
+static void logStoreFailure(NSURLRequest *request, NSData *data, NSURLResponse *response) {
+  NSString *host = request.URL.host.lowercaseString;
+  if (![host hasPrefix:@"amp-api"] || ![host hasSuffix:@".apps.apple.com"] ||
+      ![response isKindOfClass:[NSHTTPURLResponse class]] ||
+      ((NSHTTPURLResponse *)response).statusCode != 401) return;
+  NSDictionary *headers = request.allHTTPHeaderFields;
+  NSArray *names = @[@"Authorization", @"X-Apple-Store-Front", @"X-Apple-CloudKit-User-Record-Name",
+                     @"X-Apple-I-MD", @"X-Apple-AMD", @"X-Mme-Device-Id"];
+  NSMutableArray *present = [NSMutableArray array];
+  for (NSString *name in names) if (headerValueCI(headers, name)) [present addObject:name];
+  id obj = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+  NSMutableArray *codes = [NSMutableArray array];
+  if ([obj isKindOfClass:[NSDictionary class]]) {
+    id errors = obj[@"errors"];
+    if ([errors isKindOfClass:[NSArray class]]) {
+      for (id entry in errors) {
+        id code = [entry isKindOfClass:[NSDictionary class]] ? entry[@"code"] : nil;
+        if ([code isKindOfClass:[NSNumber class]]) [codes addObject:code];
+        else if ([code isKindOfClass:[NSString class]] && [code length] <= 40 &&
+                 [code rangeOfCharacterFromSet:[[NSCharacterSet alphanumericCharacterSet] invertedSet]].location == NSNotFound)
+          [codes addObject:code];
+      }
+    }
+  }
+  alog(@"store 401 header names=%@ error codes=%@", present, codes);
 }
 
 static NSURLSessionDataTask *diagnostic_dataTaskWithReqComp(
@@ -1801,6 +1832,7 @@ static id hooked_beginDataTask(
   void (^wrapped)(NSData *, NSURLResponse *, NSError *) = completionHandler;
   if (completionHandler) {
     wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
+      logStoreFailure(request, data, resp);
       logServiceResult(url, resp, err);
       if (!track) { completionHandler(data, resp, err); return; }
       NSInteger sc = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
@@ -1822,6 +1854,7 @@ static id hooked_beginAuthDataTask(
   void (^wrapped)(NSData *, NSURLResponse *, NSError *) = completionHandler;
   if (completionHandler) {
     wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
+      logStoreFailure(request, data, resp);
       logServiceResult(url, resp, err);
       if (!track) { completionHandler(data, resp, err); return; }
       NSInteger sc = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
