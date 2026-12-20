@@ -1088,7 +1088,7 @@ static __attribute__((noinline)) void log_message_strings(const Msg* m) {
 static __attribute__((noinline)) void log_persona_reply(const Msg* m) {
   static unsigned replies;
   bool user_reply = !strcmp(g_exe_path, "/usr/libexec/usermanagerd") &&
-                    m->id == 0x40000000 && m->body &&
+                    m->id == 0x20000000 && m->body &&
                     memmem(m->body, m->body_len, "bplist17", 8) &&
                     !memmem(m->body, m->body_len, "replysig", 8);
   if (user_reply && __atomic_fetch_add(&replies, 1, __ATOMIC_RELAXED) < 40) {
