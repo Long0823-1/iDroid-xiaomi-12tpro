@@ -62,10 +62,15 @@ struct Msg {
   uint32_t id;
   uint32_t reply_port;
   uint32_t dest_send_port;  // destination port whose srights ref this message owns (0 if none)
-  uint64_t io_notifier;  // the weak notifier reference carried by an IOKit callback
+  // IOKit callbacks and guest vouchers never share a message.
+  union {
+    uint64_t io_notifier;  // weak IOKit callback reference
+    uint32_t voucher_port;  // owned send right when has_voucher is set
+  };
   uint32_t ndesc;
   uint8_t dest_right, reply_right;
   bool starts_io_interest;  // the first descriptor owns the registration right
+  bool has_voucher;
   Desc* descs;
   uint8_t* body;
   uint32_t body_len;
@@ -1023,12 +1028,13 @@ void release_right(uint32_t id, uint8_t right) {
 
 void destroy_msg(Msg* m) {
   if (!m) return;
-  if (m->io_notifier) {
+  if (!m->has_voucher && m->io_notifier) {
     // An unread callback gone: the next change sends another.
     if (const uint32_t id = port_for_key(m->io_notifier)) g->ports[id].interest_queued = false;
   }
   if (m->dest_send_port) drop_send(m->dest_send_port);
   release_right(m->reply_port, m->reply_right);
+  if (m->has_voucher) release_right(m->voucher_port, R_SEND);
   for (uint32_t i = 0; i < m->ndesc; ++i) {
     Desc& d = m->descs[i];
     if (d.type == 0 || d.type == 4) release_right(d.port, d.right);
@@ -1500,7 +1506,7 @@ uint64_t scan_msg_descriptors(const uint8_t* buf, uint32_t size, uint32_t bits,
   return MACH_MSG_SUCCESS;
 }
 
-uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t local, uint32_t id,
+uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t local, uint32_t voucher, uint32_t id,
                     Sender sender, Msg** out, DeallocList* deallocs = nullptr) {
   Msg* m = shm::make<Msg>();
   m->bits = bits & 0x80000000u;
@@ -1528,6 +1534,21 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
     return MACH_SEND_INVALID_RIGHT;
   }
   if (local && m->reply_right == R_NONE) m->reply_right = result_type(local_disp);
+  // A voucher in the header is a send right to a voucher object. Carry its
+  // right with the message until copyout or destruction.
+  uint32_t voucher_disp = (bits >> 16) & 0x1f;
+  if (voucher && voucher != kDead) {
+    const Entry* e = entry(voucher);
+    uint8_t right = R_NONE;
+    if (!e || e->port == kDead || g->ports[e->port].kind != Kind::kKobj ||
+        g->ports[e->port].kobj != mig::Kobj::kVoucher ||
+        (voucher_disp != 17 && voucher_disp != 19) ||
+        !copyin(voucher, voucher_disp, &m->voucher_port, &right)) {
+      destroy_msg(m);
+      return 0x10000005;  // MACH_SEND_INVALID_VOUCHER
+    }
+    m->has_voucher = true;
+  }
   const uint8_t* p = buf + 24;
   const uint8_t* end = buf + size;
   if (bits & 0x80000000u) {
@@ -1649,6 +1670,7 @@ struct CopyoutMeta {
   uint32_t size;
   uint32_t reply_name;
   uint32_t local_name;
+  uint32_t voucher_name;
   uint32_t seqno;
   uint64_t context;
   uint64_t io_interest;  // the notifier this registration reply hands over (activate_io_interest)
@@ -1675,9 +1697,9 @@ void activate_io_interest(uint64_t key) {
 
 // Phase 1 of copyout (under g->lock): transfer carried port rights into this task's space
 // and snapshot port metadata. Repurposes d.port / d.ports[k] to hold receiver names.
-CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
+CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id, uint64_t options) {
   CopyoutMeta meta{};
-  if (m->io_notifier) {
+  if (!m->has_voucher && m->io_notifier) {
     // Queued messages must not keep a released registration alive. IOKit checks
     // for an outstanding user reference before invoking the callback.
     const uint32_t id = port_for_key(m->io_notifier);
@@ -1690,6 +1712,16 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
   }
   meta.reply_name = insert(m->reply_port, m->reply_right);
   m->reply_port = 0;
+  if (m->has_voucher) {
+    if (options & 0x800 /*MACH_RCV_VOUCHER*/) {
+      meta.voucher_name = insert(m->voucher_port, R_SEND);
+      if (meta.voucher_name) m->bits |= 17u << 16;
+    } else {
+      release_right(m->voucher_port, R_SEND);
+    }
+    m->has_voucher = false;
+    m->io_notifier = 0;
+  }
   Port& dp = g->ports[dest_id];
   uint32_t idx = rev(g_task)[dest_id];
   meta.local_name = idx ? name_of(idx) : 0;
@@ -1734,7 +1766,7 @@ void fill_trailer(uint8_t tr[68], const Msg* m, uint32_t tsize, uint32_t seqno, 
 void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t options) {
   uint32_t bits = m->bits | (static_cast<uint32_t>(m->dest_right) << 8) |
                   (meta.reply_name ? m->reply_right : 0);
-  uint32_t h[6] = {bits, meta.size, meta.reply_name, meta.local_name, 0, m->id};
+  uint32_t h[6] = {bits, meta.size, meta.reply_name, meta.local_name, meta.voucher_name, m->id};
   memcpy(out, h, 24);
   uint8_t* p = out + 24;
   if (m->bits & 0x80000000u) {
@@ -1919,7 +1951,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         --p.count;
         if (!p.head) port_clear_ready(p);
         if (p.count < p.qlimit) on_queue_space(id);
-        meta = prepare_copyout_msg(m, id);
+        meta = prepare_copyout_msg(m, id, options);
         meta.size = msg_bytes;
         *out_size = meta.size;
         got = m;
@@ -4014,7 +4046,7 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   memcpy(&bits, msg, 4);
   memcpy(&id, msg + 20, 4);
   Msg* m;
-  uint64_t r = copyin_msg(msg, size, bits & ~0x1F1Fu, 0, id, Sender::kKernel, &m);
+  uint64_t r = copyin_msg(msg, size, bits & ~0x1F1Fu, 0, 0, id, Sender::kKernel, &m);
   if (r) {
     release_right(dest_id, right);
     drop_send(notifier);
@@ -4163,7 +4195,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
               send_err = MACH_SEND_INVALID_DEST;
             } else {
               Msg* m;
-              send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, Sender::kTask, &m, &deallocs);
+              send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.voucher, a.id, Sender::kTask, &m, &deallocs);
               if (!send_err) {
                 m->dest_right = right == R_RECEIVE ? static_cast<uint8_t>(R_SEND) : right;
                 if (right == R_SEND) m->dest_send_port = dest_id;
