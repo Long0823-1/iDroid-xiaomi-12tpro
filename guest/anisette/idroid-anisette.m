@@ -1799,8 +1799,10 @@ static id hooked_beginDataTask(
   BOOL track = isGSATrackedURL(url);
   NSString *u = url.absoluteString ?: @"";
   void (^wrapped)(NSData *, NSURLResponse *, NSError *) = completionHandler;
-  if (track && completionHandler) {
+  if (completionHandler) {
     wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
+      logServiceResult(url, resp, err);
+      if (!track) { completionHandler(data, resp, err); return; }
       NSInteger sc = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
       alog(@"AKURLSession beginDataTask done sc=%ld len=%lu err=%@(%ld) url=%@",
            (long)sc, (unsigned long)data.length, err.domain, (long)err.code, u);
@@ -1818,8 +1820,10 @@ static id hooked_beginAuthDataTask(
   BOOL track = isGSATrackedURL(url);
   NSString *u = url.absoluteString ?: @"";
   void (^wrapped)(NSData *, NSURLResponse *, NSError *) = completionHandler;
-  if (track && completionHandler) {
+  if (completionHandler) {
     wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
+      logServiceResult(url, resp, err);
+      if (!track) { completionHandler(data, resp, err); return; }
       NSInteger sc = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
       alog(@"AKURLSession beginAuthDataTask done sc=%ld len=%lu err=%@(%ld) url=%@",
            (long)sc, (unsigned long)data.length, err.domain, (long)err.code, u);
