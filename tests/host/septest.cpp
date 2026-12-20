@@ -576,6 +576,24 @@ int main() {
     check(sk_shared == rk_shared, "skck matches peer RefKey ock");
   }
 
+  // 5) Unsupported post-quantum ML-KEM / Kyber RefKey types (kt >= 9, e.g. 10/11) must fail
+  //    cleanly with kIOReturnBadArgument so MessageProtection falls back via Swift `try`
+  //    instead of hitting `try! MLKEM1024.PublicKey(rawRepresentation:)` on a 0/32-byte pubkey.
+  {
+    constexpr int32_t kBadArg = static_cast<int32_t>(0xe00002c2);
+    for (int64_t bad_kt : {9LL, 10LL, 11LL, 12LL, -1LL}) {
+      uint32_t inband_out = 4096;
+      uint64_t ool_written = 0;
+      std::vector<uint64_t> oscal;
+      std::vector<uint8_t> obytes(4096);
+      int32_t ret = 0;
+      const std::string req = make_set_str({kv_str("o", "oc"), kv_int("bc", 6), kv_int("kt", bad_kt)});
+      bool handled = idroid::sep::aks_method(0, 43, {0}, req, 0, &inband_out,
+                                             0, 0, &ool_written, oscal, obytes, &ret);
+      check(handled && ret == kBadArg, "unsupported PQ/Kyber kt rejected cleanly");
+    }
+  }
+
   printf("septest: all virtual SEP tests passed\n");
   return 0;
 }

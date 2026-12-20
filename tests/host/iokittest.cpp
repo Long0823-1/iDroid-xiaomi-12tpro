@@ -72,9 +72,11 @@ namespace vm {
 int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
   static uint32_t queues[3][0x10000 / sizeof(uint32_t)];
   static unsigned used;
-  static uint32_t frame_info_queue[0x4000 / sizeof(uint32_t)];
-  if (size == sizeof frame_info_queue) {
-    *addr = reinterpret_cast<uint64_t>(frame_info_queue);
+  static uint32_t frame_info_queues[4][0x4000 / sizeof(uint32_t)];
+  static unsigned fi_used;
+  if (size == sizeof frame_info_queues[0]) {
+    if (fi_used >= 4) return 1;
+    *addr = reinterpret_cast<uint64_t>(frame_info_queues[fi_used++]);
     return 0;
   }
   if (size != sizeof queues[0] || used == 3) return 1;
@@ -98,11 +100,12 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
 }  // namespace trap
 
 static bool g_test_mac = false;
+static bool g_test_duo = false;
 
 namespace identity {
 unsigned display_scale() { return 2; }
 bool mac() { return g_test_mac; }
-bool duo() { return false; }
+bool duo() { return g_test_duo; }
 bool phone() { return !g_test_mac; }
 const Identity& get() {
   static Identity i;
@@ -2059,6 +2062,164 @@ int main() {
     }
     int status = 0;
     expect("GPU method replies", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      g_test_duo = true;
+      gpu::available = false;
+      gpu::hosted = true;
+      hostlink::g_refresh_hz = 120;
+
+      // 1) Dual-pipe IOMobileFramebufferShim FrameInfo isolation (disp0 vs dispsec).
+      std::string matchFb;
+      putCStr(matchFb, "<dict><key>IOProviderClass</key><string>IOMobileFramebufferShim</string></dict>");
+      const uint64_t fb_iter = ask_port(2804, mig::Kobj::kIoObject, 0, matchFb);
+      uint64_t fb0 = ask_port(2802, mig::Kobj::kIoIterator, fb_iter);
+      uint64_t fb1 = ask_port(2802, mig::Kobj::kIoIterator, fb_iter);
+      expect("duo has two IOMobileFramebufferShim nodes", (fb0 != ~0ull && fb1 != ~0ull && fb0 != fb1) ? 1 : 0, 1);
+
+      auto open_conn = [&](uint64_t obj, uint32_t type) -> uint64_t {
+        auto r = hid_request(2862, mig::Kobj::kIoObject, obj, type);
+        uint64_t c = ~0ull;
+        if (!r.ret && r.ports.size() == 1) ipc::kobject_of(r.ports[0], &c);
+        return c;
+      };
+      uint64_t c0 = open_conn(fb0, 0), c1 = open_conn(fb1, 0);
+      expect("duo opens both framebuffer connections", (c0 != ~0ull && c1 != ~0ull) ? 1 : 0, 1);
+      auto is_main = [&](uint64_t c) -> uint64_t {
+        auto r = call_method(c, 18, {}, nullptr, 0, 0, 1);
+        uint64_t v = 99;
+        if (!r.ret && r.payload.size() >= 16) memcpy(&v, r.payload.data() + 8, 8);
+        return v;
+      };
+      if (is_main(c0) == 0 && is_main(c1) == 1) std::swap(c0, c1);
+      expect("duo disp0 IsMainDisplay=1 and dispsec IsMainDisplay=0",
+             (is_main(c0) == 1 && is_main(c1) == 0) ? 1 : 0, 1);
+
+      auto map_fi = [&](uint64_t c) -> uint32_t* {
+        if (hid_request(2818, mig::Kobj::kIoConnect, c, 3).ret != 0) return nullptr;
+        auto mapped = hid_request(2863, mig::Kobj::kIoConnect, c, 3);
+        if (mapped.ret != 0 || mapped.payload.size() < 16) return nullptr;
+        uint64_t qaddr = 0;
+        memcpy(&qaddr, mapped.payload.data(), 8);
+        return reinterpret_cast<uint32_t*>(qaddr);
+      };
+      uint32_t* q0 = map_fi(c0);
+      uint32_t* q1 = map_fi(c1);
+      expect("duo maps distinct FrameInfo queues per pipe", (q0 && q1 && q0 != q1) ? 1 : 0, 1);
+
+      // Enable FrameInfo on both pipes, then disable pipe 0 (disp0 turning off on unfold).
+      expect("duo fi0 mask", call_method(c0, 73, {3, 3}, nullptr, 0, 0).ret, 0);
+      expect("duo fi0 enable", call_method(c0, 72, {0x1000, 0x2000, 3, 0}, nullptr, 0, 0).ret, 0);
+      expect("duo fi1 mask", call_method(c1, 73, {3, 3}, nullptr, 0, 0).ret, 0);
+      expect("duo fi1 enable", call_method(c1, 72, {0x1000, 0x2000, 3, 0}, nullptr, 0, 0).ret, 0);
+      expect("duo fi0 disable on unfold", call_method(c0, 72, {0, 0, 3, 0}, nullptr, 0, 0).ret, 0);
+
+      // Submit a SwapEnd on dispsec (c1) and verify dispsec's queue receives Presentation_time while disp0 stays empty.
+      std::vector<uint8_t> swap_in(0x14c, 0);
+      const uint64_t req_ts = 24000000;
+      const uint32_t swap_ids[5] = {77, 7, 0, 0, 0};
+      memcpy(swap_in.data(), &req_ts, 8);
+      memcpy(swap_in.data() + 0x98, swap_ids, sizeof swap_ids);
+      expect("duo dispsec SwapEnd", call_method(c1, 5, {}, swap_in.data(), swap_in.size(), 0).ret, 0);
+      expect("duo disp0 queue untouched while dispsec receives Presentation_time",
+             (q0 && q1 && q0[2] == 0 && q1[2] > 0) ? 1 : 0, 1);
+
+      // 2) {0xFF0C, 0x1D} DeviceState HID service: copyEvent + bidirectional landscape (ROTATION_90 & ROTATION_270).
+      std::string matchDs;
+      putCStr(matchDs, "<dict><key>PrimaryUsagePage</key><integer>65292</integer>"
+                       "<key>PrimaryUsage</key><integer>29</integer></dict>");
+      const uint64_t ds_node = ask_port(2873, mig::Kobj::kIoObject, 0, matchDs);
+      expect("duo publishes {0xFF0C, 0x1D} devicestate HID service", ds_node != ~0ull, 1);
+      uint64_t ds_conn = 0;
+      uint32_t* dsq = ds_node != ~0ull ? open_hid_queue(ds_node, ds_conn) : nullptr;
+      expect("duo maps and arms devicestate queue",
+             (dsq != nullptr && hid_request(2818, mig::Kobj::kIoConnect, ds_conn).ret == 0) ? 1 : 0, 1);
+
+      uint32_t ds_read = 0;
+      auto pop_ds = [&](uint8_t report_out[8]) -> bool {
+        if (!dsq || ds_read == dsq[2]) return false;
+        const uint8_t* ent = reinterpret_cast<const uint8_t*>(dsq + 3) + ds_read;
+        uint32_t sz = 0;
+        memcpy(&sz, ent, 4);
+        if (sz != 64) return false;
+        memcpy(report_out, ent + 4 + 56, 8);
+        ds_read += 4 + sz;
+        return true;
+      };
+      uint8_t rep[8] = {};
+      expect("duo devicestate emits initial boot packet on open", pop_ds(rep) ? 1 : 0, 1);
+      expect("initial unfolded packet has type=2 hingeState=3 (OpenFlat) stable=2",
+             (rep[0] == 2 && rep[4] == 3 && rep[6] == 2 && rep[7] == 1) ? 1 : 0, 1);
+
+      // Rotate to ROTATION_90 (q=1 -> orient=3 LandscapeLeft), even as a seed-only update when ORIENTATION micros==0.
+      if (hostlink::deliver_input) {
+        hostlink::Input in{};
+        in.kind = hostlink::Input::kSensor;
+        in.a = hostlink::kOrientation;
+        in.x = 3.0f;
+        in.z = 1.0f;  // seed_only
+        hostlink::deliver_input(in);
+      }
+      expect("ROTATION_90 (orient=3) emits DeviceState with inner=3 outer=4 hinge=3",
+             (pop_ds(rep) && rep[1] == 3 && rep[2] == 4 && rep[3] == 3 && rep[4] == 3) ? 1 : 0, 1);
+
+      // Rotate 180 deg to reverse landscape ROTATION_270 (q=3 -> orient=4 LandscapeRight).
+      if (hostlink::deliver_input) {
+        hostlink::Input in{};
+        in.kind = hostlink::Input::kSensor;
+        in.a = hostlink::kOrientation;
+        in.x = 4.0f;
+        in.z = 1.0f;  // seed_only
+        hostlink::deliver_input(in);
+      }
+      expect("ROTATION_270 (orient=4) emits DeviceState with inner=4 outer=3 hinge=3",
+             (pop_ds(rep) && rep[1] == 4 && rep[2] == 3 && rep[3] == 4 && rep[4] == 3) ? 1 : 0, 1);
+
+      // Verify copyEvent (selector 2, scalar[0]=1) returns matching 64-byte HidDeviceStateEvent.
+      auto ce = call_method(ds_conn, 2, {1, 0}, nullptr, 0, 64, 0);
+      uint32_t ce_len = 0;
+      if (!ce.ret && ce.payload.size() >= 4) memcpy(&ce_len, ce.payload.data(), 4);
+      expect("devicestate copyEvent returns 64 bytes with inner=4 outer=3 hinge=3",
+             (!ce.ret && ce_len == 64 && ce.payload.size() >= 4 + 64 &&
+              static_cast<uint8_t>(ce.payload[4 + 56]) == 2 &&
+              static_cast<uint8_t>(ce.payload[4 + 58]) == 3 &&
+              static_cast<uint8_t>(ce.payload[4 + 59]) == 4 &&
+              static_cast<uint8_t>(ce.payload[4 + 60]) == 3) ? 1 : 0, 1);
+
+      // Fold closed -> hingeState=1 (Closed), inner=0 (Ambiguous), outer=4.
+      if (hostlink::deliver_input) {
+        hostlink::Input fold_in{};
+        fold_in.kind = hostlink::Input::kFold;
+        fold_in.a = 1;
+        fold_in.x = 0.0f;
+        hostlink::deliver_input(fold_in);
+      }
+      expect("folding Duo emits DeviceState with hinge=1 inner=0 outer=4",
+             (pop_ds(rep) && rep[2] == 4 && rep[3] == 0 && rep[4] == 1) ? 1 : 0, 1);
+
+      // Restore shared shm fold & orientation state before exiting child.
+      if (hostlink::deliver_input) {
+        hostlink::Input unfold_in{};
+        unfold_in.kind = hostlink::Input::kFold;
+        unfold_in.a = 0;
+        unfold_in.x = 180.0f;
+        hostlink::deliver_input(unfold_in);
+        hostlink::Input rst_in{};
+        rst_in.kind = hostlink::Input::kSensor;
+        rst_in.a = hostlink::kOrientation;
+        rst_in.x = 1.0f;
+        rst_in.z = 1.0f;
+        hostlink::deliver_input(rst_in);
+      }
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    int status = 0;
+    expect("Duo dual-pipe FrameInfo and DeviceState bidirectional landscape",
+           child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
   }
   // The registry loads once per process. Check the camera's class chain on
   // separate boots, including a GPU available only to wallpaper providers.
