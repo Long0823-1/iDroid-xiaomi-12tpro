@@ -192,6 +192,16 @@ PersonaTable* personas() {
                      "FEEDEEEE-DDDD-CCCC-BBBB-330000000000");
         persona_fill(g_personas->info[g_personas->n++], 199, 5 /*PERSONA_DEFAULT*/, 0,
                      "FEEDEEEE-DDDD-CCCC-BBBB-550000000000");
+        // launchd spawns every user/501 service into that user's system-proxy persona
+        // (type 6) and some (accountsd) into a type 4 one; without them it logs
+        // "No matching personas of type 6 uid 501" and spawns with no persona at all,
+        // so usermanagerd cannot map the pid to the mobile user's persona list and
+        // installd aborts on its daemon container. Unique strings follow the manifest
+        // derivation (type digit repeated, then the uid).
+        persona_fill(g_personas->info[g_personas->n++], 301, 6 /*PERSONA_SYSTEM_PROXY*/, 501,
+                     "FEEDEEEE-DDDD-CCCC-BBBB-6666000001F5");
+        persona_fill(g_personas->info[g_personas->n++], 401, 4, 501,
+                     "FEEDEEEE-DDDD-CCCC-BBBB-4444000001F5");
       }
       // A watch's launchd spawns nothing into a persona, and its daemons still ask for the
       // caller's (containermanagerd refuses a client without one): there every process is
