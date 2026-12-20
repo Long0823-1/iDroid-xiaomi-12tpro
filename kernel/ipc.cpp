@@ -1084,37 +1084,6 @@ static __attribute__((noinline)) void log_message_strings(const Msg* m) {
   if (n) logf("    strings: %s", out);
 }
 
-// Temporary diagnostics for persona replies during boot investigation.
-static __attribute__((noinline)) void log_persona_reply(const Msg* m) {
-  static unsigned replies;
-  bool user_reply = !strcmp(g_exe_path, "/usr/libexec/usermanagerd") &&
-                    m->id == 0x20000000 && m->body &&
-                    memmem(m->body, m->body_len, "bplist17", 8) &&
-                    !memmem(m->body, m->body_len, "replysig", 8);
-  if (user_reply && __atomic_fetch_add(&replies, 1, __ATOMIC_RELAXED) < 40) {
-    for (size_t off = 0; off < m->body_len && off < 4096; off += 512) {
-      char hex[1025];
-      size_t count = m->body_len - off < 512 ? m->body_len - off : 512;
-      for (size_t i = 0; i < count; ++i) snprintf(hex + 2 * i, 3, "%02x", m->body[off + i]);
-      logf("persona-response pid %d id %u off %zu: %s", m->sender_pid, m->id, off, hex);
-    }
-  }
-  auto dump = [&](const uint8_t* data, size_t len) {
-    if (!data || len < 10 ||
-        (!memmem(data, len, "UserPersona", 11) && !memmem(data, len, "UMPersona", 9))) return;
-    for (size_t off = 0; off < len && off < 4096; off += 512) {
-      char hex[1025];
-      size_t count = len - off < 512 ? len - off : 512;
-      for (size_t i = 0; i < count; ++i) snprintf(hex + 2 * i, 3, "%02x", data[off + i]);
-      logf("persona-reply pid %d id %u off %zu: %s", m->sender_pid, m->id, off, hex);
-    }
-  };
-  dump(m->body, m->body_len);
-  for (uint32_t i = 0; i < m->ndesc; ++i)
-    if (m->descs[i].type == 1 || m->descs[i].type == 3)
-      dump(m->descs[i].data, m->descs[i].size);
-}
-
 void enqueue(uint32_t id, Msg* m) {
   Port& p = g->ports[id];
   if (!p.alive) {
@@ -1125,7 +1094,6 @@ void enqueue(uint32_t id, Msg* m) {
        p.recv_task, p.hook_task, p.nsets, p.count);
   if (log_on(Log::kTrap)) {
     log_message_strings(m);
-    log_persona_reply(m);
   }
   if (log_on(Log::kLoad)) {
     for (uint32_t i = 0; i < m->ndesc; ++i)

@@ -35,6 +35,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
+#include "protection.h"
 #include "sandbox.h"
 #include "trap.h"
 #include "proc.h"
@@ -69,7 +70,7 @@ struct Mount {
 const Mount kMounts[] = {
     {"/", "apfs", "com.apple.os.update-0000000000000000@/dev/disk0s1s1", 0x1 | 0x1000 | 0x4000 | 0x8000 | 0x800000 | 0x40000000, 0x1000001},
     {"/dev", "devfs", "devfs", 0x1000 | 0x100000, 0x2000002},
-    {"/private/var", "apfs", "/dev/disk0s1s2", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x800000, 0x1000002},
+    {"/private/var", "apfs", "/dev/disk0s1s2", 0x8 | 0x10 | 0x80 | 0x1000 | 0x8000 | 0x800000, 0x1000002},
     {"/private/preboot", "apfs", "/dev/disk0s1s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x800000, 0x1000003},
     {"/System/Cryptexes/OS", "apfs", "/dev/disk2s1", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
 };
@@ -773,11 +774,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x8000000: o.ref(guest_path, static_cast<uint32_t>(strlen(guest_path) + 1)); break;
       case 0x10000000: ts(st.st_ctim); break;
       case 0x20000000: break;  // placed first, above
-      // DATA_PROTECT_FLAGS: class D (no protection), what F_GETPROTECTIONCLASS answers.
-      // Nothing here is encrypted per class; a file whose class reads as unset (0) fails
-      // the checks of those that keep their files readable while locked (PosterBoard
-      // takes its data store as broken and shows no wallpaper).
-      case 0x40000000: o.put32(4); break;
+      // DATA_PROTECT_FLAGS: the stored class, or class D for an unclassified file.
+      case 0x40000000: o.put32(protection::get(host_path, fd)); break;
     }
   }
   if (rv) {

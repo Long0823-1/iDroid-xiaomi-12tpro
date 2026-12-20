@@ -168,7 +168,7 @@ PersonaTable* personas() {
     if (g_personas->n == 0) {
       // usermanagerd derives uid 501's personal persona unique string as this UUID and skips
       // kpersona_palloc when id 1000 already exists; containermanagerd validates queries by it.
-      persona_fill(g_personas->info[0], 1000, 5 /*PERSONA_DEFAULT*/, 501,
+      persona_fill(g_personas->info[0], 1000, 0 /*PERSONA_PERSONAL*/, 501,
                    "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5");
       persona_fill(g_personas->info[1], 1001, 6 /*PERSONA_SYSTEM_PROXY*/, 0, "systemproxy");
       g_personas->n = 2;
@@ -271,8 +271,6 @@ Sys persona_call(const uint64_t* a) {
   bool container_caller = strcmp(caller_base, "containermanagerd") == 0 ||
                           strcmp(caller_base, "containermanagerd_system") == 0;
   if (container_caller && (current == 301 || current == 401)) current = 200;
-  ILOG(kLoad, "persona op %u caller pid %d (%s) about pid %d current %u", op,
-       proc::self_pid(), g_exe_path, about, current);
   shm::Hold h(t->lock);
   auto id_of = [&](int i) { uint32_t v; memcpy(&v, t->info[i] + 4, 4); return v; };
   auto type_of = [&](int i) { int32_t v; memcpy(&v, t->info[i] + 8, 4); return v; };
@@ -321,7 +319,6 @@ Sys persona_call(const uint64_t* a) {
     case 5: {  // INFO (id*, 0: the caller's) -> info
       uint32_t id = 0;
       if (a[3]) memcpy(&id, gp<uint8_t>(a[3]), 4);
-      ILOG(kLoad, "persona INFO requested id %u", id);
       if (!id) id = current;
       if (container_caller && (id == 301 || id == 401)) id = 200;
       for (int i = 0; i < t->n; ++i)

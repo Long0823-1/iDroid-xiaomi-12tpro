@@ -997,6 +997,10 @@ func jobCmd(args []string) (result error) {
 		}
 		return refreshMacDefaultWallpaper(*root)
 	}
+	// Repair existing iOS manifests before starting the guest.
+	if err := repairPersonalPersona(*root); err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot repair personal persona: %v\n", err)
+	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
 	// install. The disabled overrides first, then the cache, which is made again from .orig
 	// with iDroid's jobs in it and stamped only once written (pruneLaunchdCache does nothing
