@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include "identity.h"
+#include "kem.h"
 #include "log.h"
 #include "path.h"
 #include "shm.h"
@@ -32,6 +33,7 @@ namespace {
 constexpr int32_t kIOReturnSuccess = 0;
 constexpr int32_t kIOReturnBadArgument = static_cast<int32_t>(0xe00002c2u);
 constexpr int32_t kIOReturnNoSpace = static_cast<int32_t>(0xe00002e8u);
+constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xe00002c7u);
 constexpr uint32_t kLegacyWrappedKeyMagic = 0x574b4449u;  // 'IDKW': pre-vSEP AppleKeyStore envelope
 
 // Verified iPadOS 27.2.1 (24B156) AKSIdentity.State & LockState constants:
@@ -1200,13 +1202,29 @@ bool write_output(const uint8_t* data, size_t len, uint32_t* inband_out, uint64_
 // Virtual SEP RefKey & SystemKey Operations (sel = 43 _aks_operation)
 // ---------------------------------------------------------------------------
 struct RefKeyMaterial {
-  int64_t bc = 6;       // keyclass
-  int64_t kt = 1;       // key type: 1/10 = AES-256 symmetric, 4/5 = NIST P-256, 3/6 = 32B raw
+  int64_t bc = 6;  // keyclass
+  // Key type: 1/2/3/6 = symmetric/raw, 4/5/7/8 = NIST P-256,
+  // 9 = Kyber-768, 10 = Kyber-1024, 13 = ML-KEM-768, 14 = ML-KEM-1024.
+  int64_t kt = 1;
   uint8_t kid[16] = {};
-  uint8_t raw[32] = {}; // 32-byte symmetric key or big-endian P-256 private scalar d
-  uint8_t compact_pub[32] = {};
+  // Secret material: 32-byte symmetric key / big-endian P-256 private scalar
+  // d, or the 64-byte KEM seed (d || z) for kt 9/10/13/14.
+  std::vector<uint8_t> secret;
+  // Public key: 32-byte RFC 6090 compact P-256 X, or the 1184/1568-byte KEM
+  // encapsulation key. Empty for symmetric keys.
+  std::vector<uint8_t> pub;
   bool has_pub = false;
 };
+
+bool is_p256_kt(int64_t kt) { return kt == 4 || kt == 5 || kt == 7 || kt == 8; }
+bool is_sym_kt(int64_t kt) { return kt == 1 || kt == 2 || kt == 3 || kt == 6; }
+
+// Expected secret-material length for a RefKey type, or 0 if unsupported.
+size_t refkey_secret_len(int64_t kt) {
+  if (is_p256_kt(kt) || is_sym_kt(kt)) return 32;
+  if (kem::is_kem_kt(kt)) return 64;  // KEM seed (d || z)
+  return 0;
+}
 
 void derive_refkey_wrap_key(const uint8_t kid[16], int64_t bc, int64_t kt,
                             uint8_t kek_out[32], uint8_t aad_out[24]) {
@@ -1225,43 +1243,62 @@ bool create_ref_key(int64_t bc, int64_t req_kt, const DerField* ed_field,
   RefKeyMaterial m;
   m.bc = bc;
   // securityd ks_crypt (0x1001aa1a4) passes kt = 0 for default symmetric wrap RefKeys.
-  // Reject non-P256 / post-quantum ML-KEM (Kyber768/1024, kt >= 9) types so AKSRefKey
-  // returns a recoverable error instead of an empty/32B pubkey that trips try! in MessageProtection.
+  // KEM types (kt 9/10 = Kyber-768/1024, kt 13/14 = ML-KEM-768/1024) are
+  // software-generated keypairs whose 64-byte seed (d || z) is wrapped into
+  // 'wk' like any other RefKey secret; the full encapsulation key goes in
+  // 'pub' so CryptoTokenKit/MessageProtection get a correctly sized key.
+  // Other kt values (11/12, negatives, ...) stay rejected.
   m.kt = (req_kt == 0) ? 1 : req_kt;
-  const bool is_p256 = (m.kt == 4 || m.kt == 5 || m.kt == 7 || m.kt == 8);
-  const bool is_sym = (m.kt == 1 || m.kt == 2 || m.kt == 3 || m.kt == 6);
-  if (!is_p256 && !is_sym) return false;
-  uint8_t seed[32];
-  if (!fill_random(m.kid, 16) || !fill_random(seed, 32)) return false;
+  const bool is_p256 = is_p256_kt(m.kt);
+  const bool is_sym = is_sym_kt(m.kt);
+  kem::Alg kem_alg;
+  const bool is_kem = kem::alg_from_kt(m.kt, &kem_alg);
+  if (!is_p256 && !is_sym && !is_kem) return false;
+  if (!fill_random(m.kid, 16)) return false;
 
-  if (is_p256) {
-    p256::U256 d{}, qx{}, qy{};
-    p256::derive_scalar_from_seed(seed, &d);
-    p256::normalize_compact_keypair(&d, &qx, &qy);
-    p256::to_be(d, m.raw);
-    p256::to_be(qx, m.compact_pub);
+  if (is_kem) {
+    m.secret.resize(64);
+    if (!fill_random(m.secret.data(), m.secret.size())) return false;
+    if (!kem::keygen_from_seed(kem_alg, m.secret.data(), &m.pub)) return false;
     m.has_pub = true;
   } else {
-    memcpy(m.raw, seed, 32);
-    m.has_pub = false;
+    uint8_t seed[32];
+    if (!fill_random(seed, 32)) return false;
+    m.secret.assign(32, 0);
+    if (is_p256) {
+      p256::U256 d{}, qx{}, qy{};
+      p256::derive_scalar_from_seed(seed, &d);
+      p256::normalize_compact_keypair(&d, &qx, &qy);
+      p256::to_be(d, m.secret.data());
+      m.pub.assign(32, 0);
+      p256::to_be(qx, m.pub.data());
+      m.has_pub = true;
+    } else {
+      memcpy(m.secret.data(), seed, 32);
+      m.has_pub = false;
+    }
   }
 
   uint8_t kek[32], aad[24], iv[12];
   if (!fill_random(iv, 12)) return false;
   derive_refkey_wrap_key(m.kid, m.bc, m.kt, kek, aad);
-  uint8_t wk[12 + 32 + 16];
-  memcpy(wk, iv, 12);
-  aes_gcm_encrypt(kek, 32, iv, 12, aad, 24, m.raw, 32, wk + 12, wk + 44);
+  // 'wk' = iv(12) || AES-256-GCM(secret) || tag(16); variable length because
+  // KEM seeds are 64 bytes (wk = 92) while sym/P-256 secrets are 32 (wk = 60).
+  std::vector<uint8_t> wk(12 + m.secret.size() + 16);
+  memcpy(wk.data(), iv, 12);
+  aes_gcm_encrypt(kek, 32, iv, 12, aad, 24, m.secret.data(), m.secret.size(),
+                  wk.data() + 12, wk.data() + 12 + m.secret.size());
 
   std::vector<std::vector<uint8_t>> inner_elems;
   inner_elems.push_back(make_der_kv_int("bc", m.bc));
   inner_elems.push_back(make_der_kv_int("kt", m.kt));
   inner_elems.push_back(make_der_kv_int("kv", 1));
   inner_elems.push_back(make_der_kv_bytes("kid", m.kid, 16));
-  inner_elems.push_back(make_der_kv_bytes("wk", wk, sizeof wk));
+  inner_elems.push_back(make_der_kv_bytes("wk", wk.data(), wk.size()));
   if (m.has_pub) {
     // Verified AppleKeyStore +0x367c: P-256 'pub' MUST be 32-byte RFC 6090 compact X.
-    inner_elems.push_back(make_der_kv_bytes("pub", m.compact_pub, 32));
+    // KEM 'pub' is the full 1184/1568-byte encapsulation key.
+    inner_elems.push_back(make_der_kv_bytes("pub", m.pub.data(), m.pub.size()));
   }
   if (ed_field && ed_field->vlen > 0) {
     inner_elems.push_back(make_der_kv_bytes("ed", ed_field->val, ed_field->vlen));
@@ -1275,25 +1312,46 @@ bool create_ref_key(int64_t bc, int64_t req_kt, const DerField* ed_field,
 bool unwrap_ref_key_set(const std::vector<DerField>& rk_fields, RefKeyMaterial* mat_out) {
   const DerField* kid_f = find_field(rk_fields, "kid");
   const DerField* wk_f = find_field(rk_fields, "wk");
-  if (!kid_f || !wk_f || kid_f->vlen != 16 || wk_f->vlen != (12 + 32 + 16)) return false;
+  if (!kid_f || !wk_f || kid_f->vlen != 16) return false;
 
   RefKeyMaterial m;
   if (!field_int64(rk_fields, "bc", &m.bc)) m.bc = 6;
   if (!field_int64(rk_fields, "kt", &m.kt)) m.kt = 1;
   memcpy(m.kid, kid_f->val, 16);
 
+  // 'wk' = iv(12) || ct || tag(16); ct length must match the secret length
+  // for this kt exactly (32 sym/P-256, 64 KEM seed). Unknown kt is rejected
+  // here too, so a tampered kt cannot reinterpret a blob of another type
+  // (the wrap key and AAD also bind bc/kt, so GCM would fail regardless).
+  const size_t secret_len = refkey_secret_len(m.kt);
+  if (secret_len == 0 || wk_f->vlen != 12 + secret_len + 16) return false;
+
   uint8_t kek[32], aad[24];
   derive_refkey_wrap_key(m.kid, m.bc, m.kt, kek, aad);
+  m.secret.assign(secret_len, 0);
   if (!aes_gcm_decrypt(kek, 32, wk_f->val, 12, aad, 24,
-                       wk_f->val + 12, 32, wk_f->val + 44, m.raw)) {
+                       wk_f->val + 12, secret_len, wk_f->val + 12 + secret_len,
+                       m.secret.data())) {
     return false;
   }
   const DerField* pub_f = find_field(rk_fields, "pub");
-  if (pub_f && pub_f->vlen == 32) {
-    memcpy(m.compact_pub, pub_f->val, 32);
+  kem::Alg kem_alg;
+  if (kem::alg_from_kt(m.kt, &kem_alg)) {
+    // KEM public key is regenerated from the seed; a present 'pub' must
+    // match it byte-for-byte so a tampered blob cannot redirect
+    // encapsulation to an attacker-chosen key.
+    if (!kem::keygen_from_seed(kem_alg, m.secret.data(), &m.pub)) return false;
+    m.has_pub = true;
+    if (pub_f && (pub_f->vlen != m.pub.size() ||
+                  memcmp(pub_f->val, m.pub.data(), m.pub.size()) != 0)) {
+      return false;
+    }
+  } else if (pub_f && pub_f->vlen == 32) {
+    // P-256 compact public key (unchanged legacy behavior).
+    m.pub.assign(pub_f->val, pub_f->val + 32);
     m.has_pub = true;
   }
-  *mat_out = m;
+  *mat_out = std::move(m);
   return true;
 }
 
@@ -1337,10 +1395,12 @@ void unwrap_optional_octet_string(const uint8_t* in, size_t in_len,
 }
 
 void derive_refkey_sym_aead_key(const RefKeyMaterial& m, uint8_t key_out[32]) {
-  if (m.kt == 4 || m.kt == 5 || m.kt == 7 || m.kt == 8) {
-    hkdf_sha256_32(m.kid, 16, m.raw, 32, "iDroid-vSEP-EC-SymWrap", key_out);
+  // Callers must have rejected KEM keys (type-confusion guard); secret is
+  // 32 bytes for both remaining families.
+  if (is_p256_kt(m.kt)) {
+    hkdf_sha256_32(m.kid, 16, m.secret.data(), 32, "iDroid-vSEP-EC-SymWrap", key_out);
   } else {
-    memcpy(key_out, m.raw, 32);
+    memcpy(key_out, m.secret.data(), 32);
   }
 }
 
@@ -1488,7 +1548,11 @@ void derive_system_key(int64_t skt, int64_t skg, p256::U256* d_out,
   p256::scalar_mul(*d_out, p256::kGx, p256::kGy, qx_out, qy_out);
 }
 
-bool handle_aks_operation(const std::string& inband, std::vector<uint8_t>* out_bytes) {
+// Returns false on failure with *err_out set (kIOReturnBadArgument unless a
+// more specific code such as kIOReturnUnsupported applies).
+bool handle_aks_operation(const std::string& inband, std::vector<uint8_t>* out_bytes,
+                          int32_t* err_out) {
+  *err_out = kIOReturnBadArgument;
   static constexpr uint8_t kEmptySet[] = {0x31, 0x00};
   std::vector<DerField> fields;
   if (inband.empty() ||
@@ -1515,7 +1579,8 @@ bool handle_aks_operation(const std::string& inband, std::vector<uint8_t>* out_b
     RefKeyMaterial m;
     const DerField* df = find_field(fields, "d");
     if (!df || !extract_ref_key(fields, &m)) return false;
-    p256::U256 d = p256::from_be(m.raw);
+    if (kem::is_kem_kt(m.kt)) return false;  // KEM keys cannot sign
+    p256::U256 d = p256::from_be(m.secret.data());
     std::vector<uint8_t> sig_der;
     if (!p256::ecdsa_sign_der(d, df->val, df->vlen, sig_der)) return false;
     *out_bytes = wrap_der_tlv(0x04, sig_der.data(), sig_der.size());
@@ -1528,12 +1593,13 @@ bool handle_aks_operation(const std::string& inband, std::vector<uint8_t>* out_b
     const DerField* pf = find_field(fields, "pub");
     if (!pf) pf = find_field(fields, "d");
     if (!pf || !extract_ref_key(fields, &m)) return false;
+    if (kem::is_kem_kt(m.kt)) return false;  // KEM uses oke/okd, not ECDH
     const uint8_t* pub_bytes = nullptr;
     size_t pub_len = 0;
     unwrap_optional_octet_string(pf->val, pf->vlen, &pub_bytes, &pub_len);
     p256::U256 px{}, py{}, sx{}, sy{};
     if (!p256::import_public_key(pub_bytes, pub_len, &px, &py)) return false;
-    p256::U256 d = p256::from_be(m.raw);
+    p256::U256 d = p256::from_be(m.secret.data());
     if (!p256::scalar_mul(d, px, py, &sx, &sy)) return false;
     uint8_t shared_x[32];
     p256::to_be(sx, shared_x);
@@ -1546,6 +1612,7 @@ bool handle_aks_operation(const std::string& inband, std::vector<uint8_t>* out_b
     RefKeyMaterial m;
     const DerField* df = find_field(fields, "d");
     if (!df || !extract_ref_key(fields, &m)) return false;
+    if (kem::is_kem_kt(m.kt)) return false;  // KEM keys encapsulate via oke
     return refkey_sym_encrypt_tlv(m, df->val, df->vlen, out_bytes);
   }
 
@@ -1554,6 +1621,7 @@ bool handle_aks_operation(const std::string& inband, std::vector<uint8_t>* out_b
     RefKeyMaterial m;
     const DerField* df = find_field(fields, "d");
     if (!df || !extract_ref_key(fields, &m)) return false;
+    if (kem::is_kem_kt(m.kt)) return false;  // KEM keys decapsulate via okd
     return refkey_sym_decrypt_tlv(m, *df, out_bytes);
   }
 
@@ -1564,6 +1632,7 @@ bool handle_aks_operation(const std::string& inband, std::vector<uint8_t>* out_b
     field_int64(fields, "kt", &kt);
     const DerField* df = find_field(fields, "d");
     if (!df) return false;
+    if (kem::is_kem_kt(kt)) return false;
     RefKeyMaterial m;
     std::vector<uint8_t> rk_set, enc_tlv;
     if (!create_ref_key(bc, kt, find_field(fields, "ed"), &m, &rk_set)) return false;
@@ -1593,7 +1662,8 @@ bool handle_aks_operation(const std::string& inband, std::vector<uint8_t>* out_b
       } else {
         RefKeyMaterial m;
         if (!extract_ref_key(fields, &m) || !m.has_pub) return false;
-        memcpy(fallback_pub, m.compact_pub, 32);
+        if (kem::is_kem_kt(m.kt)) return false;  // KEM keys cannot do ECIES
+        memcpy(fallback_pub, m.pub.data(), 32);
         pub_ptr = fallback_pub;
         pub_len = 32;
       }
@@ -1602,7 +1672,8 @@ bool handle_aks_operation(const std::string& inband, std::vector<uint8_t>* out_b
     }
     RefKeyMaterial m;
     if (!extract_ref_key(fields, &m)) return false;
-    p256::U256 priv_d = p256::from_be(m.raw);
+    if (kem::is_kem_kt(m.kt)) return false;  // KEM keys cannot do ECIES
+    p256::U256 priv_d = p256::from_be(m.secret.data());
     if (op == "oecd") {
       return ecies_decrypt_raw(priv_d, df->val, df->vlen,
                                in_s1, in_s1_len, in_s2, in_s2_len, out_bytes);
@@ -1658,8 +1729,88 @@ bool handle_aks_operation(const std::string& inband, std::vector<uint8_t>* out_b
     return true;
   }
 
-  // 10) Attestation & certification ops ('oa', 'osa', 'oga', 'oska', 'oskc', 'osc')
+  // 10) 'oke': KEM encapsulate against a RefKey public key.
+  //     Request:  {'o': "oke", 'rk': <refkey>} (a bare {'pub', 'kt'} pair is
+  //               also accepted for encapsulating to a peer public key).
+  //     Response: DER SET {'d': <ciphertext>, 'ock': <32B shared secret>}.
+  //     Wire format is inferred from the neighbouring op conventions and is
+  //     not yet confirmed against a real SEP (see septest KEM section).
+  if (op == "oke") {
+    kem::Alg alg;
+    std::vector<uint8_t> pub;
+    if (find_field(fields, "rk")) {
+      RefKeyMaterial m;
+      if (!extract_ref_key(fields, &m)) return false;
+      if (!kem::alg_from_kt(m.kt, &alg)) return false;  // non-KEM key
+      pub = m.pub;  // regenerated from seed during unwrap; tamper-checked
+    } else {
+      const DerField* pf = find_field(fields, "pub");
+      int64_t kt = 0;
+      if (!pf || !field_int64(fields, "kt", &kt) || !kem::alg_from_kt(kt, &alg))
+        return false;
+      const uint8_t* pub_ptr = nullptr;
+      size_t pub_len = 0;
+      unwrap_optional_octet_string(pf->val, pf->vlen, &pub_ptr, &pub_len);
+      if (pub_len != kem::params(alg).pub_len) return false;
+      pub.assign(pub_ptr, pub_ptr + pub_len);
+    }
+    uint8_t m_rand[32], ss[32];
+    if (!fill_random(m_rand, sizeof m_rand)) return false;
+    std::vector<uint8_t> ct;
+    if (!kem::encaps(alg, pub.data(), pub.size(), m_rand, &ct, ss)) return false;
+    *out_bytes = make_der_set({
+        make_der_kv_bytes("d", ct.data(), ct.size()),
+        make_der_kv_bytes("ock", ss, sizeof ss),
+    });
+    return true;
+  }
+
+  // 11) 'okd': KEM decapsulate. Request {'o': "okd", 'rk': <refkey>,
+  //     'd': <ciphertext>}; response is the raw 32-byte shared secret
+  //     (inferred wire format, not yet confirmed against a real SEP).
+  //     A malformed-length ciphertext is rejected; a well-formed but
+  //     tampered ciphertext yields the implicit-rejection secret.
+  if (op == "okd") {
+    RefKeyMaterial m;
+    const DerField* df = find_field(fields, "d");
+    if (!df || !extract_ref_key(fields, &m)) return false;
+    kem::Alg alg;
+    if (!kem::alg_from_kt(m.kt, &alg)) return false;  // non-KEM key
+    const size_t ct_len = kem::params(alg).ct_len;
+    const uint8_t* ct_ptr = df->val;
+    size_t ct_vlen = df->vlen;
+    if (ct_vlen != ct_len) {
+      // Tolerate one DER OCTET STRING wrapper around the ciphertext.
+      unwrap_optional_octet_string(df->val, df->vlen, &ct_ptr, &ct_vlen);
+    }
+    if (ct_vlen != ct_len) return false;
+    out_bytes->assign(32, 0);
+    return kem::decaps(alg, m.secret.data(), ct_ptr, ct_vlen, out_bytes->data());
+  }
+
+  // 12) 'ovk' / 'odel': validate the RefKey blob (unwrap + pub consistency)
+  //     and acknowledge. Stateless model: no server-side key table exists,
+  //     so delete is a validated no-op, as in aks.h. A missing or tampered
+  //     blob is an error rather than a silent empty success.
+  if (op == "ovk" || op == "odel") {
+    RefKeyMaterial m;
+    if (!extract_ref_key(fields, &m)) return false;
+    out_bytes->assign(kEmptySet, kEmptySet + sizeof kEmptySet);
+    return true;
+  }
+
+  // 13) Attestation & certification ops ('oa', 'osa', 'oga', 'oska', 'oskc', 'osc')
   if (op == "oa" || op == "osa" || op == "oga" || op == "oska" || op == "oskc" || op == "osc") {
+    if (find_field(fields, "rk")) {
+      RefKeyMaterial m;
+      if (!extract_ref_key(fields, &m)) return false;
+      if (kem::is_kem_kt(m.kt)) {
+        // No hardware attestation exists for software-generated KEM keys;
+        // do not fabricate one.
+        *err_out = kIOReturnUnsupported;
+        return false;
+      }
+    }
     p256::U256 d{}, qx{}, qy{};
     derive_system_key(2, 0, &d, &qx, &qy);
     uint8_t digest[32];
@@ -1670,7 +1821,7 @@ bool handle_aks_operation(const std::string& inband, std::vector<uint8_t>* out_b
     return true;
   }
 
-  // 11) Lifecycle no-ops ('odel', 'osko', 'ovk', 'oiko', etc.) -> empty DER SET {0x31, 0x00}
+  // 14) Other lifecycle no-ops ('osko', 'oiko', etc.) -> empty DER SET {0x31, 0x00}
   out_bytes->assign(kEmptySet, kEmptySet + sizeof kEmptySet);
   return true;
 }
@@ -1899,10 +2050,11 @@ bool aks_method(uint32_t conn_type, uint32_t selector, const std::vector<uint64_
              summary.c_str(), static_cast<unsigned long long>(ool_out));
       }
       std::vector<uint8_t> out;
-      if (!handle_aks_operation(inband, &out)) {
+      int32_t op_err = kIOReturnBadArgument;
+      if (!handle_aks_operation(inband, &out, &op_err)) {
         *inband_out = 0;
         *ool_written = 0;
-        *ret_out = kIOReturnBadArgument;
+        *ret_out = op_err;
         return true;
       }
       return write_output(out.data(), out.size(), inband_out, ool_addr, ool_out, ool_written,
@@ -1936,7 +2088,6 @@ bool fairplay_or_sep_method(const std::string& cls, uint32_t conn_type, uint32_t
                             uint64_t ool_out, uint64_t* ool_written,
                             std::vector<uint64_t>& oscal, std::vector<uint8_t>& obytes,
                             int32_t* ret_out) {
-  static constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xe00002c7u);
   *ret_out = kIOReturnSuccess;
   (void)oscal;
   (void)ool_addr;

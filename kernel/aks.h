@@ -650,6 +650,11 @@ inline int32_t parse_ref_key_blob(DerView blob, ParsedRefKey& parsed) {
     return kReturnDecodeError;
   if (!dict_find(inner_rk, "kv", kv_der) || !read_int(kv_der, kv) || kv != 1)
     return kReturnDecodeError;
+  // Non-symmetric key types belong to the virtual SEP (kernel/sep.cpp),
+  // whose blobs carry kid/wk/pub instead of this layer's id field. Report
+  // Unsupported before validating id so the caller falls through to sep
+  // instead of failing with a decode error on a well-formed SEP blob.
+  if (parsed.key_type != kKeyTypeSym) return kReturnUnsupported;
   if (!dict_find(inner_rk, "id", id_der) || !read_exact_tlv(id_der, kTagOctet, id_bytes) ||
       id_bytes.len != kRefKeyIdFieldSize)
     return kReturnDecodeError;
@@ -662,7 +667,6 @@ inline int32_t parse_ref_key_blob(DerView blob, ParsedRefKey& parsed) {
   DerView ed;
   if (!find_external_data(blob, ed)) return kReturnDecodeError;
   parsed.ed = ed;
-  if (parsed.key_type != kKeyTypeSym) return kReturnUnsupported;
   return check_key_class(parsed.key_class, kReturnDecodeError);
 }
 

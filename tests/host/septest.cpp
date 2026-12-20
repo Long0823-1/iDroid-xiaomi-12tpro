@@ -6,7 +6,10 @@
 // RFC 6090 compact P-256 public keys), symmetric AES-256-GCM wrap/unwrap & encrypt/decrypt
 // ('ow'/'ouw', 'oe'/'od', 'ocwe'/'ocww'), RFC 6979 ECDSA-P256 signing ('osgn' with
 // independent P-256 signature verification), ECDH ('ock' across compact & X9.63 keys),
-// ECIES ('oece'/'oecd'/'oect'), and SEP system keys ('oskgp'/'osks'/'skck').
+// ECIES ('oece'/'oecd'/'oect'), SEP system keys ('oskgp'/'osks'/'skck'), and
+// software KEM RefKeys (kt 9/10 Kyber-768/1024, kt 13/14 ML-KEM-768/1024 via
+// kernel/kem.h: 'oc' pub sizes, 'oke'/'okd' round-trip, implicit rejection,
+// type-confusion guards, and wk/pub tamper rejection).
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -20,6 +23,7 @@
 #include <vector>
 
 #include "../../kernel/identity.h"
+#include "../../kernel/kem.h"
 #include "../../kernel/log.h"
 #include "../../kernel/path.h"
 #include "../../kernel/sep.h"
@@ -206,6 +210,51 @@ std::vector<uint8_t> call_aks_op(const std::string& req_der) {
   check(handled && ret == 0, "aks_method sel=43 success");
   check(inband_out == obytes.size(), "inband_out matches obytes.size()");
   return obytes;
+}
+
+int32_t call_aks_op_ret(const std::string& req_der) {
+  uint32_t inband_out = 8192;
+  uint64_t ool_written = 0;
+  std::vector<uint64_t> oscal;
+  std::vector<uint8_t> obytes(8192);
+  int32_t ret = -1;
+  bool handled = idroid::sep::aks_method(0, 43, {0}, req_der, 0, &inband_out,
+                                         0, 0, &ool_written, oscal, obytes, &ret);
+  check(handled, "aks_method sel=43 handled");
+  return ret;
+}
+
+std::vector<uint8_t> from_hex(const char* hex) {
+  std::vector<uint8_t> out;
+  for (size_t i = 0; hex[i] && hex[i + 1]; i += 2) {
+    auto nib = [](char c) -> uint8_t {
+      if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+      if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
+      return static_cast<uint8_t>(c - 'A' + 10);
+    };
+    out.push_back(static_cast<uint8_t>((nib(hex[i]) << 4) | nib(hex[i + 1])));
+  }
+  return out;
+}
+
+// Rebuild an inner RefKey SET with replaced wk/pub, for tamper tests.
+std::vector<uint8_t> rebuild_rk(const std::vector<uint8_t>& rk_raw,
+                                const std::vector<uint8_t>& wk,
+                                const std::vector<uint8_t>& pub) {
+  std::vector<uint8_t> bc_v, kt_v, kv_v, kid_v;
+  check(find_in_set(rk_raw, "bc", nullptr, &bc_v), "rebuild bc");
+  check(find_in_set(rk_raw, "kt", nullptr, &kt_v), "rebuild kt");
+  check(find_in_set(rk_raw, "kv", nullptr, &kv_v), "rebuild kv");
+  check(find_in_set(rk_raw, "kid", nullptr, &kid_v), "rebuild kid");
+  std::string inner = make_set_str({
+      kv_int("bc", decode_int_val(bc_v)),
+      kv_int("kt", decode_int_val(kt_v)),
+      kv_int("kv", decode_int_val(kv_v)),
+      kv_oct("kid", kid_v.data(), kid_v.size()),
+      kv_oct("wk", wk.data(), wk.size()),
+      kv_oct("pub", pub.data(), pub.size()),
+  });
+  return std::vector<uint8_t>(inner.begin(), inner.end());
 }
 
 // Independent standalone 256-bit P-256 ECDSA verifier to verify vSEP's signatures mathematically.
@@ -576,21 +625,299 @@ int main() {
     check(sk_shared == rk_shared, "skck matches peer RefKey ock");
   }
 
-  // 5) Unsupported post-quantum ML-KEM / Kyber RefKey types (kt >= 9, e.g. 10/11) must fail
-  //    cleanly with kIOReturnBadArgument so MessageProtection falls back via Swift `try`
-  //    instead of hitting `try! MLKEM1024.PublicKey(rawRepresentation:)` on a 0/32-byte pubkey.
+  // 5) Software KEM RefKeys (kernel/kem.h): Kyber round-3 (kt 9/10) and
+  //    FIPS 203 ML-KEM (kt 13/14). identityservicesd creates kt=10 via
+  //    CryptoTokenKit sepk and try!-constructs an MLKEM1024 public key from
+  //    'pub', so 'oc' must return a full-size encapsulation key.
   {
     constexpr int32_t kBadArg = static_cast<int32_t>(0xe00002c2);
-    for (int64_t bad_kt : {9LL, 10LL, 11LL, 12LL, -1LL}) {
-      uint32_t inband_out = 4096;
-      uint64_t ool_written = 0;
-      std::vector<uint64_t> oscal;
-      std::vector<uint8_t> obytes(4096);
-      int32_t ret = 0;
-      const std::string req = make_set_str({kv_str("o", "oc"), kv_int("bc", 6), kv_int("kt", bad_kt)});
-      bool handled = idroid::sep::aks_method(0, 43, {0}, req, 0, &inband_out,
-                                             0, 0, &ool_written, oscal, obytes, &ret);
-      check(handled && ret == kBadArg, "unsupported PQ/Kyber kt rejected cleanly");
+    constexpr int32_t kUnsupported = static_cast<int32_t>(0xe00002c7);
+
+    // 5a) Keccak/SHA3/SHAKE known answers (FIPS 202 examples, empty input).
+    {
+      uint8_t digest[64];
+      idroid::kem::sha3_256(reinterpret_cast<const uint8_t*>(""), 0, digest);
+      check(std::vector<uint8_t>(digest, digest + 32) ==
+                from_hex("a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"),
+            "SHA3-256 empty KAT");
+      idroid::kem::sha3_512(reinterpret_cast<const uint8_t*>(""), 0, digest);
+      check(std::vector<uint8_t>(digest, digest + 64) ==
+                from_hex("a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a"
+                         "615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26"),
+            "SHA3-512 empty KAT");
+      idroid::kem::shake128(reinterpret_cast<const uint8_t*>(""), 0, digest, 32);
+      check(std::vector<uint8_t>(digest, digest + 32) ==
+                from_hex("7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26"),
+            "SHAKE128 empty KAT");
+      idroid::kem::shake256(reinterpret_cast<const uint8_t*>(""), 0, digest, 32);
+      check(std::vector<uint8_t>(digest, digest + 32) ==
+                from_hex("46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f"),
+            "SHAKE256 empty KAT");
+    }
+
+    // 5b) Deterministic KEM KATs: seed d||z = 00 01 .. 3f, encaps message
+    //     m = a5*32. Expected ek/ct are pinned by SHA3-256 digest, shared
+    //     secrets in full (including the implicit-rejection secret for
+    //     ct[0] ^= 1). Vector provenance: generated with an independent
+    //     Python implementation written directly from the FIPS 203 /
+    //     Kyber round-3 algorithm definitions; the ML-KEM-768/1024 ek
+    //     digests and decapsulation secrets were additionally cross-checked
+    //     byte-for-byte against Go's crypto/mlkem (NewDecapsulationKey768/
+    //     1024 from the same 64-byte seed, Decapsulate of the same ct) on
+    //     2026-12-20. Kyber shares the K-PKE core and differs only in the
+    //     hash framing pinned here.
+    struct KemKat {
+      idroid::kem::Alg alg;
+      int64_t kt;
+      size_t pub_len;
+      size_t ct_len;
+      const char* ek_sha3;
+      const char* ct_sha3;
+      const char* ss;
+      const char* ss_tamper;
+    };
+    const KemKat kKats[] = {
+        {idroid::kem::Alg::kKyber768, 9, 1184, 1088,
+         "0df97a95f3e9fcaa29e04ffc0b246f17b50a19e74c90f88dadc41837dddcb6d1",
+         "f1bdeabaf4b9fbf8ff0f4f003d7eb2925ff5e4c59403ef2717052d9c262d6d6e",
+         "61d7ef4a70ba33e92581c8e1d78d7cbee21e143b51a52fd1854da106493d03ec",
+         "3a8989f48b00bada47de7e5a3d8366374778e71f1522b637d4a4758a843cc743"},
+        {idroid::kem::Alg::kKyber1024, 10, 1568, 1568,
+         "8db2bf117dfa02aaa1994384bbf77a1054cc601b1d3c6fb6b215823f55e6e7bf",
+         "b53f6283a1116e4bff8a706ac467a35fd00842004b131229e1c2c55e0e6b8344",
+         "4db7b92e5e3d14b1c31a6fa7d22a061f515fb2954ad94b9141f4ea4dca143c43",
+         "1f415fe6f7fbea863235cc81c927713dc901514ab2569d1f5c7a58aca60b11ed"},
+        {idroid::kem::Alg::kMlKem768, 13, 1184, 1088,
+         "a24e16d8f8f9383a95b77050f4d9fd2f5733eec1d63ef3c23ebf9918173669a7",
+         "feb92dccfd7ed3317606e3ca96d093169d24a019fe00412534364d1ff04b3430",
+         "e99b5205edfaec7c0a9686684256dfd4a25a4ff4d760ef69f913e9878c05c4ca",
+         "9e40bf84f54a7d492b103ac3e0779474c4e7c1e43dadeca06c7d3a5d321020cf"},
+        {idroid::kem::Alg::kMlKem1024, 14, 1568, 1568,
+         "61349e5c131a7e116a0463861d7d18663c5627c38c7147ddaadfd48acd7a4535",
+         "98b36c0c8ec98181ef47096006523f2092324e8bef50e238b7548aca46840cd9",
+         "c5960fa68784df41af3d9defaf85b76c6363d85595a3c8603a7e1be0ef697ffc",
+         "32d8c41ac10d6faae439a5c86904a750a08f4c472bf31c30ef0a7ab23939cead"},
+    };
+    uint8_t kem_seed[64];
+    for (int i = 0; i < 64; ++i) kem_seed[i] = static_cast<uint8_t>(i);
+    uint8_t kem_m[32];
+    memset(kem_m, 0xa5, sizeof kem_m);
+    for (const KemKat& kat : kKats) {
+      std::vector<uint8_t> pub, ct;
+      uint8_t ss[32], ss2[32], digest[32];
+      check(idroid::kem::keygen_from_seed(kat.alg, kem_seed, &pub), "KEM KAT keygen");
+      check(pub.size() == kat.pub_len, "KEM KAT pub length");
+      idroid::kem::sha3_256(pub.data(), pub.size(), digest);
+      check(std::vector<uint8_t>(digest, digest + 32) == from_hex(kat.ek_sha3),
+            "KEM KAT ek digest");
+      check(idroid::kem::encaps(kat.alg, pub.data(), pub.size(), kem_m, &ct, ss),
+            "KEM KAT encaps");
+      check(ct.size() == kat.ct_len, "KEM KAT ct length");
+      idroid::kem::sha3_256(ct.data(), ct.size(), digest);
+      check(std::vector<uint8_t>(digest, digest + 32) == from_hex(kat.ct_sha3),
+            "KEM KAT ct digest");
+      check(std::vector<uint8_t>(ss, ss + 32) == from_hex(kat.ss), "KEM KAT shared secret");
+      check(idroid::kem::decaps(kat.alg, kem_seed, ct.data(), ct.size(), ss2),
+            "KEM KAT decaps");
+      check(memcmp(ss, ss2, 32) == 0, "KEM KAT decaps matches encaps");
+      ct[0] ^= 1;
+      check(idroid::kem::decaps(kat.alg, kem_seed, ct.data(), ct.size(), ss2),
+            "KEM KAT tampered decaps");
+      check(std::vector<uint8_t>(ss2, ss2 + 32) == from_hex(kat.ss_tamper),
+            "KEM KAT implicit rejection secret");
+      check(!idroid::kem::decaps(kat.alg, kem_seed, ct.data(), ct.size() - 1, ss2),
+            "KEM decaps rejects short ct");
+      check(!idroid::kem::encaps(kat.alg, pub.data(), pub.size() - 1, kem_m, &ct, ss),
+            "KEM encaps rejects short pub");
+    }
+
+    // 5c) RefKey flow per kt: 'oc' pub/wk sizes, 'oke' -> 'okd' agreement,
+    //     implicit rejection, ct length rejection, ovk/odel validation.
+    std::vector<uint8_t> kem_rk;  // kt=10 blob, reused by guard tests below
+    for (const KemKat& kat : kKats) {
+      auto oc_out = call_aks_op(make_set_str(
+          {kv_str("o", "oc"), kv_int("bc", 6), kv_int("kt", kat.kt)}));
+      std::vector<uint8_t> rk_raw, pub_v, wk_v, kt_v;
+      check(find_in_set(oc_out, "rk", nullptr, nullptr, &rk_raw), "KEM oc has rk");
+      check(find_in_set(rk_raw, "kt", nullptr, &kt_v) && decode_int_val(kt_v) == kat.kt,
+            "KEM oc kt preserved");
+      check(find_in_set(rk_raw, "pub", nullptr, &pub_v) && pub_v.size() == kat.pub_len,
+            "KEM oc full-size pub");
+      check(find_in_set(rk_raw, "wk", nullptr, &wk_v) && wk_v.size() == 12 + 64 + 16,
+            "KEM oc wk wraps 64-byte seed");
+      if (kat.kt == 10) kem_rk = rk_raw;
+
+      auto oke_out = call_aks_op(make_set_str({kv_str("o", "oke"), kv_raw("rk", rk_raw)}));
+      std::vector<uint8_t> ct_v, ss_v;
+      check(find_in_set(oke_out, "d", nullptr, &ct_v) && ct_v.size() == kat.ct_len,
+            "oke returns ct under 'd'");
+      check(find_in_set(oke_out, "ock", nullptr, &ss_v) && ss_v.size() == 32,
+            "oke returns shared secret under 'ock'");
+
+      auto okd_out = call_aks_op(make_set_str({
+          kv_str("o", "okd"),
+          kv_raw("rk", rk_raw),
+          kv_oct("d", ct_v.data(), ct_v.size()),
+      }));
+      check(okd_out.size() == 32 && okd_out == ss_v, "okd raw secret matches oke");
+
+      // DER OCTET STRING-wrapped ciphertext is also accepted by okd.
+      auto ct_tlv = tlv(0x04, ct_v.data(), ct_v.size());
+      auto okd_wrapped = call_aks_op(make_set_str({
+          kv_str("o", "okd"),
+          kv_raw("rk", rk_raw),
+          kv_oct("d", ct_tlv.data(), ct_tlv.size()),
+      }));
+      check(okd_wrapped == ss_v, "okd accepts wrapped ct");
+
+      // Tampered ct: implicit rejection (different, deterministic secret).
+      std::vector<uint8_t> bad_ct = ct_v;
+      bad_ct[0] ^= 1;
+      auto rej1 = call_aks_op(make_set_str({
+          kv_str("o", "okd"), kv_raw("rk", rk_raw),
+          kv_oct("d", bad_ct.data(), bad_ct.size()),
+      }));
+      auto rej2 = call_aks_op(make_set_str({
+          kv_str("o", "okd"), kv_raw("rk", rk_raw),
+          kv_oct("d", bad_ct.data(), bad_ct.size()),
+      }));
+      check(rej1.size() == 32 && rej1 != ss_v && rej1 == rej2,
+            "okd implicit rejection is deterministic");
+
+      // Wrong-length ct is a hard error, not implicit rejection.
+      check(call_aks_op_ret(make_set_str({
+                kv_str("o", "okd"), kv_raw("rk", rk_raw),
+                kv_oct("d", ct_v.data(), ct_v.size() - 1),
+            })) == kBadArg,
+            "okd rejects short ct");
+      check(call_aks_op_ret(make_set_str({
+                kv_str("o", "okd"), kv_raw("rk", rk_raw),
+                kv_oct("d", ct_v.data(), 32),
+            })) == kBadArg,
+            "okd rejects 32-byte ct");
+
+      // ovk/odel validate the blob and acknowledge with an empty SET.
+      auto ovk_out = call_aks_op(make_set_str({kv_str("o", "ovk"), kv_raw("rk", rk_raw)}));
+      check(ovk_out == std::vector<uint8_t>({0x31, 0x00}), "ovk KEM blob ok");
+      auto odel_out = call_aks_op(make_set_str({kv_str("o", "odel"), kv_raw("rk", rk_raw)}));
+      check(odel_out == std::vector<uint8_t>({0x31, 0x00}), "odel KEM blob ok");
+    }
+
+    // 5d) oke against a bare peer pub+kt, and unsupported kt rejection.
+    {
+      std::vector<uint8_t> pub_v;
+      check(find_in_set(kem_rk, "pub", nullptr, &pub_v), "kem_rk pub");
+      auto oke_out = call_aks_op(make_set_str({
+          kv_str("o", "oke"), kv_int("kt", 10),
+          kv_oct("pub", pub_v.data(), pub_v.size()),
+      }));
+      std::vector<uint8_t> ct_v, ss_v;
+      check(find_in_set(oke_out, "d", nullptr, &ct_v) && ct_v.size() == 1568,
+            "oke peer-pub ct");
+      check(find_in_set(oke_out, "ock", nullptr, &ss_v) && ss_v.size() == 32,
+            "oke peer-pub secret");
+      auto okd_out = call_aks_op(make_set_str({
+          kv_str("o", "okd"), kv_raw("rk", kem_rk),
+          kv_oct("d", ct_v.data(), ct_v.size()),
+      }));
+      check(okd_out == ss_v, "peer-pub oke decapsulates with rk");
+
+      for (int64_t bad_kt : {11LL, 12LL, 15LL, -1LL}) {
+        check(call_aks_op_ret(make_set_str(
+                  {kv_str("o", "oc"), kv_int("bc", 6), kv_int("kt", bad_kt)})) == kBadArg,
+              "unsupported kt rejected cleanly");
+      }
+    }
+
+    // 5e) Type-confusion guards: KEM keys reject P-256/symmetric ops and
+    //     vice versa; attestation for a KEM key is Unsupported.
+    {
+      uint8_t dummy[32] = {};
+      for (const char* op : {"osgn", "ock", "oe", "ow", "od", "ouw", "oecd", "oect"}) {
+        check(call_aks_op_ret(make_set_str({
+                  kv_str("o", op), kv_raw("rk", kem_rk),
+                  kv_oct("d", dummy, sizeof dummy),
+                  kv_oct("pub", dummy, sizeof dummy),
+              })) == kBadArg,
+              "KEM key rejected for non-KEM op");
+      }
+      check(call_aks_op_ret(make_set_str({
+                kv_str("o", "ocwe"), kv_int("bc", 6), kv_int("kt", 10),
+                kv_oct("d", dummy, sizeof dummy),
+            })) == kBadArg,
+            "ocwe rejects KEM kt");
+      check(call_aks_op_ret(make_set_str({
+                kv_str("o", "ocww"), kv_int("bc", 6), kv_int("kt", 13),
+                kv_oct("d", dummy, sizeof dummy),
+            })) == kBadArg,
+            "ocww rejects KEM kt");
+      for (const char* op : {"oa", "osa", "oska"}) {
+        check(call_aks_op_ret(make_set_str(
+                  {kv_str("o", op), kv_raw("rk", kem_rk)})) == kUnsupported,
+              "KEM attestation is Unsupported");
+      }
+
+      // Symmetric and P-256 keys reject oke/okd.
+      auto sym_oc = call_aks_op(make_set_str(
+          {kv_str("o", "oc"), kv_int("bc", 6), kv_int("kt", 1)}));
+      auto p256_oc = call_aks_op(make_set_str(
+          {kv_str("o", "oc"), kv_int("bc", 6), kv_int("kt", 4)}));
+      std::vector<uint8_t> sym_rk, p256_rk;
+      check(find_in_set(sym_oc, "rk", nullptr, nullptr, &sym_rk), "sym_rk");
+      check(find_in_set(p256_oc, "rk", nullptr, nullptr, &p256_rk), "p256_rk");
+      for (const auto& rk : {sym_rk, p256_rk}) {
+        check(call_aks_op_ret(make_set_str(
+                  {kv_str("o", "oke"), kv_raw("rk", rk)})) == kBadArg,
+              "non-KEM key rejected for oke");
+        check(call_aks_op_ret(make_set_str({
+                  kv_str("o", "okd"), kv_raw("rk", rk),
+                  kv_oct("d", dummy, sizeof dummy),
+              })) == kBadArg,
+              "non-KEM key rejected for okd");
+      }
+    }
+
+    // 5f) Tampered wk/pub in a KEM blob is rejected (GCM tag / regenerated
+    //     pub comparison), including via ovk/odel.
+    {
+      std::vector<uint8_t> wk_v, pub_v;
+      check(find_in_set(kem_rk, "wk", nullptr, &wk_v), "kem wk");
+      check(find_in_set(kem_rk, "pub", nullptr, &pub_v), "kem pub");
+
+      std::vector<uint8_t> bad_wk = wk_v;
+      bad_wk[20] ^= 1;
+      auto rk_bad_wk = rebuild_rk(kem_rk, bad_wk, pub_v);
+      check(call_aks_op_ret(make_set_str(
+                {kv_str("o", "oke"), kv_raw("rk", rk_bad_wk)})) == kBadArg,
+            "tampered wk rejected (oke)");
+      check(call_aks_op_ret(make_set_str(
+                {kv_str("o", "ovk"), kv_raw("rk", rk_bad_wk)})) == kBadArg,
+            "tampered wk rejected (ovk)");
+      check(call_aks_op_ret(make_set_str(
+                {kv_str("o", "odel"), kv_raw("rk", rk_bad_wk)})) == kBadArg,
+            "tampered wk rejected (odel)");
+
+      std::vector<uint8_t> bad_pub = pub_v;
+      bad_pub[0] ^= 1;
+      auto rk_bad_pub = rebuild_rk(kem_rk, wk_v, bad_pub);
+      check(call_aks_op_ret(make_set_str(
+                {kv_str("o", "oke"), kv_raw("rk", rk_bad_pub)})) == kBadArg,
+            "tampered pub rejected (oke)");
+      check(call_aks_op_ret(make_set_str(
+                {kv_str("o", "ovk"), kv_raw("rk", rk_bad_pub)})) == kBadArg,
+            "tampered pub rejected (ovk)");
+
+      std::vector<uint8_t> short_pub(pub_v.begin(), pub_v.end() - 1);
+      auto rk_short_pub = rebuild_rk(kem_rk, wk_v, short_pub);
+      check(call_aks_op_ret(make_set_str(
+                {kv_str("o", "oke"), kv_raw("rk", rk_short_pub)})) == kBadArg,
+            "short pub rejected (oke)");
+
+      // Missing blob for ovk/odel is an error, not empty success.
+      check(call_aks_op_ret(make_set_str({kv_str("o", "ovk")})) == kBadArg,
+            "ovk without rk rejected");
+      check(call_aks_op_ret(make_set_str({kv_str("o", "odel")})) == kBadArg,
+            "odel without rk rejected");
     }
   }
 
