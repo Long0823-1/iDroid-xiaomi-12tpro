@@ -252,6 +252,8 @@ Sys persona_call(const uint64_t* a) {
   if (op == 6 && a[3]) memcpy(&about, gp<uint8_t>(a[3]), 4);
   if (op == 10 && a[3]) memcpy(&about, gp<uint8_t>(a[3]) + 20, 4);
   uint32_t current = proc::persona_of_pid(about);
+  ILOG(kLoad, "persona op %u caller pid %d (%s) about pid %d current %u", op,
+       proc::self_pid(), g_exe_path, about, current);
   shm::Hold h(t->lock);
   auto id_of = [&](int i) { uint32_t v; memcpy(&v, t->info[i] + 4, 4); return v; };
   auto type_of = [&](int i) { int32_t v; memcpy(&v, t->info[i] + 8, 4); return v; };
@@ -290,6 +292,7 @@ Sys persona_call(const uint64_t* a) {
     case 5: {  // INFO (id*, 0: the caller's) -> info
       uint32_t id = 0;
       if (a[3]) memcpy(&id, gp<uint8_t>(a[3]), 4);
+      ILOG(kLoad, "persona INFO requested id %u", id);
       if (!id) id = current;
       for (int i = 0; i < t->n; ++i)
         if (id_of(i) == id) { if (a[2]) memcpy(gp<uint8_t>(a[2]), t->info[i], 348); return Sys::ok(0); }
