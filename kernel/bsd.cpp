@@ -2854,6 +2854,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (count <= 0 || count > 1024)
         return dgram ? Sys::fail(d::EINVAL_) : host(writev(fd, v, count));
       if (!guarded && log_on(Log::kTrap) && (fd == 1 || fd == 2)) {
+        bool persona_error = false;
         for (int k = 0; k < count && k < 8; ++k) {
           char t[600];
           size_t m = v[k].iov_len < sizeof t - 1 ? v[k].iov_len : sizeof t - 1;
@@ -2861,6 +2862,21 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           for (size_t q = 0; q < m; ++q) if (t[q] < 0x20 || t[q] > 0x7e) t[q] = '.';
           t[m] = 0;
           logf("  writev fd %d: %s", fd, t);
+          if (strstr(t, "Expected to find a personal persona")) persona_error = true;
+          if (persona_error) {
+            const char* p = t;
+            for (int j = 0; j < 4 && (p = strstr(p, "0x")); ++j) {
+              char* end;
+              uint64_t addr = strtoull(p, &end, 16);
+              p = end;
+              unsigned char bytes[64];
+              iovec local{bytes, sizeof bytes}, remote{reinterpret_cast<void*>(addr), sizeof bytes};
+              if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != sizeof bytes) continue;
+              char hex[129];
+              for (size_t z = 0; z < sizeof bytes; ++z) snprintf(hex + 2*z, 3, "%02x", bytes[z]);
+              logf("persona object %llx: %s", static_cast<unsigned long long>(addr), hex);
+            }
+          }
         }
       }
       if (dgram) return net_dgram_write(fd, v, count);
