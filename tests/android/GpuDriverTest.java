@@ -132,6 +132,32 @@ public class GpuDriverTest {
         }
     }
 
+    private static void checkXiaomi12TPro() {
+        // The 12T Pro (diting/SM8475) prefers Turnip and defaults to UBWC + hint + nodcc;
+        // a saved Turnip choice is still the user's (TurnipMode.current reads it first).
+        if (!Gpu.isXiaomi12TPro("diting", "SM8475")) throw new AssertionError("diting/SM8475");
+        if (Gpu.isXiaomi12TPro("diting", "SM8450")) throw new AssertionError("diting other SoC");
+        if (Gpu.isXiaomi12TPro("zeus", "SM8475")) throw new AssertionError("other SM8475 phone");
+        if (Gpu.isXiaomi12TPro(null, null)) throw new AssertionError("null device/SoC");
+        if (!Gpu.prefersTurnipSoc("SM8475") || !Gpu.prefersTurnipSoc("SM6475")
+                || Gpu.prefersTurnipSoc("SM8550") || Gpu.prefersTurnipSoc(null))
+            throw new AssertionError("Turnip SoC preference");
+        if (Gpu.TurnipMode.defaultFor(true) != Gpu.TurnipMode.UBWC_HINT
+                || Gpu.TurnipMode.defaultFor(false) != Gpu.TurnipMode.SAFE)
+            throw new AssertionError("Turnip default mode");
+        if (!Gpu.TurnipMode.UBWC_HINT.env(true).equals(Arrays.asList(
+                "TU_DEBUG=nodcc", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1")))
+            throw new AssertionError("12T Pro UBWC hint env: " + Gpu.TurnipMode.UBWC_HINT.env(true));
+        if (!Gpu.TurnipMode.UBWC_HINT.env(false).equals(Arrays.asList(
+                "TU_DEBUG=", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1")))
+            throw new AssertionError("UBWC hint env elsewhere");
+        // Every other mode keeps its own environment on the 12T Pro too, so a manual
+        // Safe/UBWC/Sysmem choice means exactly what it says there.
+        for (Gpu.TurnipMode mode : Gpu.TurnipMode.values())
+            if (mode != Gpu.TurnipMode.UBWC_HINT && !mode.env(true).equals(mode.env(false)))
+                throw new AssertionError("12T Pro changed " + mode + " env");
+    }
+
     private static void checkDriverPolicy() {
         File host = new File("libs", Gpu.HOST);
         for (Gpu.TurnipMode mode : Gpu.TurnipMode.values()) {
@@ -338,6 +364,7 @@ public class GpuDriverTest {
     }
 
     public static void main(String[] args) throws Exception {
+        checkXiaomi12TPro();
         checkDriverPolicy();
         checkAttempts();
         checkDriverOrder();

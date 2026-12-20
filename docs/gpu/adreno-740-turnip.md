@@ -100,6 +100,14 @@ On a Galaxy S23 (`SM-S911B`, Android 17 / One UI 9), turning UBWC back on with
 transitions (App Library, Safari tab overview), while the default `TU_DEBUG=noubwc` rendered
 cleanly.
 
+The Xiaomi 12T Pro (`diting`, SM8475/Adreno 730, a Vulkan 1.1 system driver) is the
+exception: Auto tries Turnip first there, and with no saved choice its Turnip mode
+defaults to **UBWC On + Flag Hint** with delta colour compression off
+(`TU_DEBUG=nodcc`), the combination measured on that phone at roughly 54–110 fps on
+home-screen swipes with no dots and Safari drawn in full, against about 20 fps for the
+uncompressed path before it. A mode saved in Settings still wins, and Safe is the way
+back if a compressed mode shows artifacts there.
+
 When the package carries Turnip, Settings → Display and graphics → Turnip GPU Mode offers the default **Safe (No UBWC)**,
 **UBWC On + Flag Hint** (run E3), **UBWC On** (Turnip's own hint default), and **Sysmem Fallback**
 (`TU_DEBUG=sysmem,noubwc`). The choice takes effect the next time the host starts with Turnip;

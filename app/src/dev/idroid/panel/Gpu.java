@@ -94,8 +94,36 @@ final class Gpu {
 
     private static boolean prefersTurnipSoc() {
         if (android.os.Build.VERSION.SDK_INT < 31) return false;
-        String soc = android.os.Build.SOC_MODEL;
-        return "SM6475".equalsIgnoreCase(soc);
+        return prefersTurnipSoc(android.os.Build.SOC_MODEL);
+    }
+
+    /**
+     * SoCs whose Qualcomm Vulkan driver is below metal2vulkan's floor, so Auto tries the
+     * packaged Turnip first instead of spending a boot on the system driver and its
+     * small-floor/adapter fallbacks (which cap the guest at 60 Hz). SM8475 (Snapdragon
+     * 8+ Gen 1, Adreno 730) ships a Vulkan 1.1 driver; measured on the Xiaomi 12T Pro
+     * (diting), Turnip draws the full compositor at the panel's 120 Hz. An explicit
+     * System choice, and a stamped record of a driver that took the device, still win
+     * (orderDrivers/preferTurnip).
+     */
+    static boolean prefersTurnipSoc(String soc) {
+        return "SM6475".equalsIgnoreCase(soc) || "SM8475".equalsIgnoreCase(soc);
+    }
+
+    /**
+     * The Xiaomi 12T Pro (diting, SM8475/Adreno 730, 1220x2712 at 120 Hz, 8 GB): the one
+     * phone where UBWC with the flag hint and no delta colour compression was measured
+     * best (home-screen swipes roughly 54-110 fps, no diamond dots, Safari drawn in
+     * full), against about 20 fps on the uncompressed path before it. Other Adreno phones keep
+     * the Safe default: on the Adreno 740 the hint flickered (docs/gpu).
+     */
+    static boolean isXiaomi12TPro() {
+        return android.os.Build.VERSION.SDK_INT >= 31
+                && isXiaomi12TPro(android.os.Build.DEVICE, android.os.Build.SOC_MODEL);
+    }
+
+    static boolean isXiaomi12TPro(String device, String soc) {
+        return "diting".equalsIgnoreCase(device) && "SM8475".equalsIgnoreCase(soc);
     }
 
     /**
@@ -127,10 +155,28 @@ final class Gpu {
             this.env = env;
         }
 
+        /** The mode a phone with no saved choice gets: the measured one on the 12T Pro. */
+        static TurnipMode defaultFor(boolean xiaomi12TPro) {
+            return xiaomi12TPro ? UBWC_HINT : SAFE;
+        }
+
         static TurnipMode current(Context c) {
-            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, SAFE.name());
+            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, null);
+            if (saved == null) return defaultFor(isXiaomi12TPro());
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return SAFE; }
+        }
+
+        /**
+         * The environment this mode starts Turnip with. UBWC_HINT on the 12T Pro also
+         * turns delta colour compression off (TU_DEBUG=nodcc), the combination measured
+         * fastest there; everywhere else the mode's own environment stands.
+         */
+        List<String> env(boolean xiaomi12TPro) {
+            if (this == UBWC_HINT && xiaomi12TPro)
+                return java.util.Arrays.asList(
+                        "TU_DEBUG=nodcc", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1");
+            return java.util.Arrays.asList(env);
         }
 
         void save(Context c) {
@@ -618,7 +664,7 @@ final class Gpu {
                     "--driver", libs);
         } else {
             Collections.addAll(o, "--env", "IDROID_VULKAN_DRIVER_NAME=" + TURNIP);
-            for (String env : turnip.env) Collections.addAll(o, "--env", env);
+            for (String env : turnip.env(isXiaomi12TPro())) Collections.addAll(o, "--env", env);
             Collections.addAll(o, "--driver", libs);
         }
         return o;
