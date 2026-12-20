@@ -956,6 +956,17 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         n = r.simple(KERN_SUCCESS, payload, sizeof payload);
         return 0;
       }
+      if (command == 5) {
+        // BANK_ORIGINATOR_PROXIMATE_PID returns two pid_t values. A task
+        // voucher has no proximate process until it is sent.
+        if (out_cap < 8) {
+          n = r.simple(3 /*KERN_NO_SPACE*/);
+          return 0;
+        }
+        uint32_t payload[3] = {8, pid, static_cast<uint32_t>(-1)};
+        n = r.simple(KERN_SUCCESS, payload, sizeof payload);
+        return 0;
+      }
       uint32_t val = command == 3 ? persona : command == 4 ? 0u : pid;
       uint32_t payload[2] = {4, val};
       n = r.simple(KERN_SUCCESS, payload, 8);

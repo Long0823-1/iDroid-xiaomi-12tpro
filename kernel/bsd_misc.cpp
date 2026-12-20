@@ -184,9 +184,9 @@ PersonaTable* personas() {
       if (identity::ios()) {
         persona_fill(g_personas->info[g_personas->n++], 200, 5 /*PERSONA_DEFAULT*/, 501,
                      "FEEDEEEE-DDDD-CCCC-BBBB-5555000001F5");
-        persona_fill(g_personas->info[g_personas->n++], 100, 4 /*PERSONA_SYSTEM*/, 501,
+        persona_fill(g_personas->info[g_personas->n++], 100, 3 /*PERSONA_PRIV*/, 501,
                      "FEEDEEEE-DDDD-CCCC-BBBB-3333000001F5");
-        persona_fill(g_personas->info[g_personas->n++], kSystemPersona, 4 /*PERSONA_SYSTEM*/, 0,
+        persona_fill(g_personas->info[g_personas->n++], kSystemPersona, 3 /*PERSONA_PRIV*/, 0,
                      "FEEDEEEE-DDDD-CCCC-BBBB-330000000000");
         persona_fill(g_personas->info[g_personas->n++], 199, 5 /*PERSONA_DEFAULT*/, 0,
                      "FEEDEEEE-DDDD-CCCC-BBBB-550000000000");

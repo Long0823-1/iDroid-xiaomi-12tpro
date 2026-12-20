@@ -1083,6 +1083,24 @@ static __attribute__((noinline)) void log_message_strings(const Msg* m) {
   if (n) logf("    strings: %s", out);
 }
 
+// Temporary diagnostics for persona replies during boot investigation.
+static __attribute__((noinline)) void log_persona_reply(const Msg* m) {
+  auto dump = [&](const uint8_t* data, size_t len) {
+    if (!data || len < 10 ||
+        (!memmem(data, len, "UserPersona", 11) && !memmem(data, len, "UMPersona", 9))) return;
+    for (size_t off = 0; off < len && off < 4096; off += 512) {
+      char hex[1025];
+      size_t count = len - off < 512 ? len - off : 512;
+      for (size_t i = 0; i < count; ++i) snprintf(hex + 2 * i, 3, "%02x", data[off + i]);
+      logf("persona-reply pid %d id %u off %zu: %s", m->sender_pid, m->id, off, hex);
+    }
+  };
+  dump(m->body, m->body_len);
+  for (uint32_t i = 0; i < m->ndesc; ++i)
+    if (m->descs[i].type == 1 || m->descs[i].type == 3)
+      dump(m->descs[i].data, m->descs[i].size);
+}
+
 void enqueue(uint32_t id, Msg* m) {
   Port& p = g->ports[id];
   if (!p.alive) {
@@ -1091,7 +1109,10 @@ void enqueue(uint32_t id, Msg* m) {
   }
   ILOG(kTrap, "  enqueue id %u -> port %u (recv task %d, hook task %d, in %u sets, queued %u)", m->id, id,
        p.recv_task, p.hook_task, p.nsets, p.count);
-  if (log_on(Log::kTrap)) log_message_strings(m);
+  if (log_on(Log::kTrap)) {
+    log_message_strings(m);
+    log_persona_reply(m);
+  }
   if (log_on(Log::kLoad)) {
     for (uint32_t i = 0; i < m->ndesc; ++i)
       if ((m->descs[i].type == 0 || m->descs[i].type == 4) && m->descs[i].right == R_RECEIVE)
