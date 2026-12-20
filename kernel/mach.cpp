@@ -358,6 +358,7 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       constexpr uint32_t kKeyAll = ~0u, kKeyBank = 3, kCopy = 1, kRemove = 2, kSendPreprocess = 5, kRedeem = 10,
                          kBankCreate = 610, kModifyPersona = 611;
       uint32_t persona = 0;
+      uint32_t voucher_pid = static_cast<uint32_t>(proc::self_pid());
       bool have = false;
       if (a[2] > 5120) return KERN_INVALID_ARGUMENT;
       for (uint64_t off = 0; off + 16 <= a[2];) {
@@ -369,6 +370,7 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
           uint64_t data = 0;
           if (r[2] && ipc::kobject_of(r[2], &data) == mig::Kobj::kVoucher) {
             persona = static_cast<uint32_t>(data);
+            voucher_pid = static_cast<uint32_t>(data >> 32);
             have = true;
           } else if (bank && r[1] == kRedeem) {
             return 0x14;  // KERN_INVALID_CAPABILITY: nothing to redeem
@@ -392,7 +394,8 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
         }
         off += 16 + r[3];
       }
-      put<uint32_t>(a[3], have ? ipc::kobject_port(mig::Kobj::kVoucher, persona) : 0);
+      uint64_t bank_data = (static_cast<uint64_t>(voucher_pid) << 32) | persona;
+      put<uint32_t>(a[3], have ? ipc::kobject_port(mig::Kobj::kVoucher, bank_data) : 0);
       return KERN_SUCCESS;
     }
     case M_task_dyld_process_info_notify_get_trap:

@@ -921,12 +921,42 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       if (kind != Kobj::kVoucher) break;
       uint32_t key = arg<uint32_t>(rq, 0), command = arg<uint32_t>(rq, 4), in_count = arg<uint32_t>(rq, 8);
       uint32_t out_cap = in_count <= 4096 ? arg<uint32_t>(rq, 12 + ((in_count + 3) & ~3u)) : 0;
-      if (key != 3 || (command != 3 && command != 4) || out_cap < 4) {
+      if (key != 3 || command < 1 || command > 5 || out_cap < 4) {
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }
-      uint32_t val = command == 3 ? static_cast<uint32_t>(rq.kobj_data) : 1u;
-      ILOG(kLoad, "voucher attr: pid %d command %u value %u", proc::self_pid(), command, val);
+      uint32_t persona = static_cast<uint32_t>(rq.kobj_data);
+      uint32_t pid = static_cast<uint32_t>(rq.kobj_data >> 32);
+      if (command == 2) {
+        // BANK_PERSONA_TOKEN contains originator and proximate process records.
+        // Layout follows XNU bank_types.h. Direct messages use the same process
+        // for both records.
+        struct PersonaInfo {
+          uint64_t unique_pid;
+          int32_t pid;
+          uint32_t flags, pidversion, persona_id, uid, gid;
+          uint8_t uuid[16];
+        };
+        static_assert(sizeof(PersonaInfo) == 48);
+        if (out_cap < 2 * sizeof(PersonaInfo)) {
+          n = r.simple(3 /*KERN_NO_SPACE*/);
+          return 0;
+        }
+        proc::Cred cred{};
+        if (!proc::cred_of_pid(static_cast<int32_t>(pid), &cred)) {
+          n = r.simple(4 /*KERN_INVALID_ARGUMENT*/);
+          return 0;
+        }
+        PersonaInfo info{pid, static_cast<int32_t>(pid), 0, 1, persona, cred.euid, cred.egid, {}};
+        uint8_t payload[4 + 2 * sizeof(PersonaInfo)];
+        uint32_t size = 2 * sizeof(PersonaInfo);
+        memcpy(payload, &size, 4);
+        memcpy(payload + 4, &info, sizeof info);
+        memcpy(payload + 4 + sizeof info, &info, sizeof info);
+        n = r.simple(KERN_SUCCESS, payload, sizeof payload);
+        return 0;
+      }
+      uint32_t val = command == 3 ? persona : command == 4 ? 0u : pid;
       uint32_t payload[2] = {4, val};
       n = r.simple(KERN_SUCCESS, payload, 8);
       return 0;
