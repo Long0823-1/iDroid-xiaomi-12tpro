@@ -1225,11 +1225,16 @@ bool create_ref_key(int64_t bc, int64_t req_kt, const DerField* ed_field,
   RefKeyMaterial m;
   m.bc = bc;
   // securityd ks_crypt (0x1001aa1a4) passes kt = 0 for default symmetric wrap RefKeys.
+  // Reject non-P256 / post-quantum ML-KEM (Kyber768/1024, kt >= 9) types so AKSRefKey
+  // returns a recoverable error instead of an empty/32B pubkey that trips try! in MessageProtection.
   m.kt = (req_kt == 0) ? 1 : req_kt;
+  const bool is_p256 = (m.kt == 4 || m.kt == 5 || m.kt == 7 || m.kt == 8);
+  const bool is_sym = (m.kt == 1 || m.kt == 2 || m.kt == 3 || m.kt == 6);
+  if (!is_p256 && !is_sym) return false;
   uint8_t seed[32];
   if (!fill_random(m.kid, 16) || !fill_random(seed, 32)) return false;
 
-  if (m.kt == 4 || m.kt == 5 || m.kt == 7 || m.kt == 8) {
+  if (is_p256) {
     p256::U256 d{}, qx{}, qy{};
     p256::derive_scalar_from_seed(seed, &d);
     p256::normalize_compact_keypair(&d, &qx, &qy);
