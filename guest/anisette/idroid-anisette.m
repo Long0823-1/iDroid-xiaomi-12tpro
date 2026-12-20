@@ -1487,6 +1487,42 @@ static NSURLSessionDataTask *hooked_dataTaskWithReqComp(
       self, _cmd, aligned, wrapped);
 }
 
+static void hookDelegateClassIfNeeded(Class cls);
+
+// Record only the host, HTTP status and error code. Never record headers,
+// query strings, response bodies or account information.
+static void logServiceResult(NSURL *url, NSURLResponse *response, NSError *error) {
+  NSString *host = url.host.lowercaseString;
+  if (!host.length) return;
+  BOOL store = [host hasPrefix:@"amp-api"] && [host hasSuffix:@".apps.apple.com"];
+  BOOL weather = [host containsString:@"weather"] || [host containsString:@"geo.apple.com"] ||
+                 [host containsString:@"gspe"] || [host containsString:@"maps.apple.com"];
+  if (!store && !weather) return;
+  NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]]
+                         ? ((NSHTTPURLResponse *)response).statusCode : 0;
+  alog(@"service result host=%@ status=%ld error=%@(%ld)",
+       host, (long)status, error.domain ?: @"-", (long)error.code);
+}
+
+static NSURLSessionDataTask *diagnostic_dataTaskWithReqComp(
+    NSURLSession *self, SEL cmd, NSURLRequest *request,
+    void (^completion)(NSData *, NSURLResponse *, NSError *)) {
+  void (^wrapped)(NSData *, NSURLResponse *, NSError *) = completion;
+  if (completion) {
+    wrapped = ^(NSData *data, NSURLResponse *response, NSError *error) {
+      logServiceResult(request.URL, response, error);
+      completion(data, response, error);
+    };
+  }
+  return ((id (*)(id, SEL, id, id))gOrigDataTaskWithReqComp)(self, cmd, request, wrapped);
+}
+
+static NSURLSessionDataTask *diagnostic_dataTaskWithReq(
+    NSURLSession *self, SEL cmd, NSURLRequest *request) {
+  if (self.delegate) hookDelegateClassIfNeeded([self.delegate class]);
+  return ((id (*)(id, SEL, id))gOrigDataTaskWithReq)(self, cmd, request);
+}
+
 static void hooked_dynDelegateResp(
     id self, SEL _cmd, NSURLSession *session, NSURLSessionDataTask *task,
     NSURLResponse *resp, void (^completionHandler)(NSURLSessionResponseDisposition)) {
@@ -1594,6 +1630,7 @@ static NSInteger gGsa503Streak = 0;
 static void hooked_dynDelegateComplete(
     id self, SEL _cmd, NSURLSession *session, NSURLSessionTask *task, NSError *error) {
   NSTimeInterval backoffSec = 0;
+  if (task) logServiceResult(task.originalRequest.URL, task.response, error);
   if (task) {
     NSString *tkey = taskKeyFor(session, task);
     NSString *u = nil;
@@ -3052,6 +3089,12 @@ static id hooked_amsRespDecode(id self, SEL _cmd, id result, NSError **error) {
                    ? ((NSURLSessionTask *)task).originalRequest.URL
                    : nil;
     NSString *us = u.absoluteString ?: @"";
+    if ([u.host.lowercaseString hasPrefix:@"amp-api"] && [u.host.lowercaseString hasSuffix:@".apps.apple.com"]) {
+      NSInteger status = [result respondsToSelector:@selector(responseStatusCode)]
+                             ? [[result valueForKey:@"responseStatusCode"] integerValue] : 0;
+      alog(@"store decode host=%@ status=%ld error=%@(%ld)",
+           u.host, (long)status, decErr.domain ?: @"-", (long)decErr.code);
+    }
     if ([us containsString:@"auth.itunes.apple.com"] || [us containsString:@"buy.itunes.apple.com"]) {
       NSData *d = [result respondsToSelector:@selector(data)] ? [result valueForKey:@"data"] : nil;
       NSInteger sc = 0;
@@ -3227,6 +3270,17 @@ static void idroid_anisette_init(void) {
     gOrigDelTaskChalMap = [NSMutableDictionary dictionary];
 
     Class sessCls = [NSURLSession class];
+    // Weather and GeoServices only use the passive result diagnostics.
+    if ([gProcName isEqualToString:@"Weather"] || [gProcName isEqualToString:@"weatherd"] ||
+        [gProcName isEqualToString:@"geod"]) {
+      NSURLSession *session = [NSURLSession sharedSession];
+      if (session) sessCls = [session class];
+      Method m1 = class_getInstanceMethod(sessCls, @selector(dataTaskWithRequest:completionHandler:));
+      if (m1) gOrigDataTaskWithReqComp = method_setImplementation(m1, (IMP)diagnostic_dataTaskWithReqComp);
+      Method m2 = class_getInstanceMethod(sessCls, @selector(dataTaskWithRequest:));
+      if (m2) gOrigDataTaskWithReq = method_setImplementation(m2, (IMP)diagnostic_dataTaskWithReq);
+      return;
+    }
     if (gIsProvider) {
       NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
       cfg.timeoutIntervalForRequest = 15.0;

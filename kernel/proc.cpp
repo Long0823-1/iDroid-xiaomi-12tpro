@@ -1199,6 +1199,8 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
           "/Applications/AccountAuthenticationDialog.app/AccountAuthenticationDialog",
           "/Applications/AMSUIAuthenticationViewService.app/AMSUIAuthenticationViewService",
           "/Applications/AppStore.app/AppStore",
+          "/System/Library/PrivateFrameworks/WeatherDaemon.framework/weatherd",
+          "/System/Library/PrivateFrameworks/GeoServices.framework/geod",
           "/System/Library/Frameworks/Accounts.framework/accountsd",
           "/usr/libexec/appleaccountd",
           "/System/Library/PrivateFrameworks/CoreCDP.framework/cdpd",
@@ -1227,6 +1229,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
       const size_t len = strlen(p);
       static const char* const kSuffixes[] = {
           "/AppStore.app/AppStore",
+          "/Weather.app/Weather",
       };
       for (const char* sfx : kSuffixes) {
         const size_t slen = strlen(sfx);
