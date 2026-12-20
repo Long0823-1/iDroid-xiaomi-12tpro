@@ -27,6 +27,7 @@
 #include "threads.h"
 #include "vm.h"
 
+namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::ipc {
 namespace {
 
@@ -1085,6 +1086,19 @@ static __attribute__((noinline)) void log_message_strings(const Msg* m) {
 
 // Temporary diagnostics for persona replies during boot investigation.
 static __attribute__((noinline)) void log_persona_reply(const Msg* m) {
+  static unsigned replies;
+  bool user_reply = !strcmp(g_exe_path, "/usr/libexec/usermanagerd") &&
+                    m->id == 0x40000000 && m->body &&
+                    memmem(m->body, m->body_len, "bplist17", 8) &&
+                    !memmem(m->body, m->body_len, "replysig", 8);
+  if (user_reply && __atomic_fetch_add(&replies, 1, __ATOMIC_RELAXED) < 40) {
+    for (size_t off = 0; off < m->body_len && off < 4096; off += 512) {
+      char hex[1025];
+      size_t count = m->body_len - off < 512 ? m->body_len - off : 512;
+      for (size_t i = 0; i < count; ++i) snprintf(hex + 2 * i, 3, "%02x", m->body[off + i]);
+      logf("persona-response pid %d id %u off %zu: %s", m->sender_pid, m->id, off, hex);
+    }
+  }
   auto dump = [&](const uint8_t* data, size_t len) {
     if (!data || len < 10 ||
         (!memmem(data, len, "UserPersona", 11) && !memmem(data, len, "UMPersona", 9))) return;
