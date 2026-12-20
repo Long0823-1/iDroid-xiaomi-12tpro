@@ -1661,7 +1661,10 @@ static NSInteger gGsa503Streak = 0;
 static void hooked_dynDelegateComplete(
     id self, SEL _cmd, NSURLSession *session, NSURLSessionTask *task, NSError *error) {
   NSTimeInterval backoffSec = 0;
-  if (task) logServiceResult(task.originalRequest.URL, task.response, error);
+  if (task) {
+    logServiceResult(task.originalRequest.URL, task.response, error);
+    logStoreFailure(task.originalRequest, nil, task.response);
+  }
   if (task) {
     NSString *tkey = taskKeyFor(session, task);
     NSString *u = nil;
